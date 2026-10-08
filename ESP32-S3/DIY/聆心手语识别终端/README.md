@@ -67,6 +67,9 @@ Arduino 侧的 P0 基线同样适用：改原例程的 `ssid` / `password` 用�
 > 现有的 `Arduino/alientek-dnesp32s3/03-tft/TFT_WiFi_Stream/` 是官方例程，
 > 其中凭据为教程占位值，可以直接参考其写法，但不要把自己的真实凭据写进去提交。
 
+完整的版本控制约定（提交前检查清单、commit 规范、回退方法）见
+[Lingxin/iot/docs/04-版本控制约定.md](../../../../Lingxin/iot/docs/04-版本控制约定.md)。
+
 ---
 
 ## 五、待办（P0 · 硬件与链路基线）
