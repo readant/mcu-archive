@@ -53,6 +53,9 @@ ESP32-S3/
 │   ├── README.md                   实例讲解总索引
 │   └── A·B·C 三阶段样板各 1 篇
 │
+├── DIY/                            ← 【自制项目】独立完成的完整项目（区别于教程例程）
+│   └── 聆心手语识别终端/            ESP32-S3 手语识别联网终端（PC 侧在 Lingxin 仓库）
+│
 ├── Arduino/                        ← Arduino 框架（快速原型）
 │   ├── README.md                   ← 板卡命名规范 / 公共库说明
 │   ├── libraries/                  ← 公共库（不入库，自行安装，见 Arduino/README.md）

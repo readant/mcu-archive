@@ -2,6 +2,10 @@
 # 期末考试（含个人信息）
 C51/期末考试/
 
+# WiFi 凭据：真实 SSID / 密码写在 wifi_config.h，永不提交
+# 只提交占位符版本 wifi_config.example.h
+wifi_config.h
+
 # ===== 版权保护 =====
 # C51学习资料（需二创后才能提交）
 C51/学习/
