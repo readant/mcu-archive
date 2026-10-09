@@ -21,7 +21,9 @@ uint32_t frameCount = 0;
 uint32_t lastTime = 0;
 float fps = 0;
 
-#define JPEG_BUF_SIZE (200 * 1024)
+// 接收缓冲：240×320 的 JPEG 实测通常 20~40 KB
+// 原值 200 KB 会耗尽 ESP32-S3 内部 RAM（静态占用 77%），导致 WebServer 起不来
+#define JPEG_BUF_SIZE (64 * 1024)
 uint8_t jpegBuf[JPEG_BUF_SIZE];
 size_t jpegLen = 0;
 
@@ -81,6 +83,9 @@ void setup() {
   
   TJpgDec.setJpgScale(1);
   TJpgDec.setCallback(tft_output);
+  // TJpgDec 输出的 RGB565 为大端序，而 TFT_eSPI 默认按小端解释。
+  // 不交换会导致颜色完全错乱 —— 实测深色背景 (16,18,24) 会显示成紫色。
+  tft.setSwapBytes(true);
 
   tft.setCursor(10, 10);
   tft.print("WiFi Connecting");
