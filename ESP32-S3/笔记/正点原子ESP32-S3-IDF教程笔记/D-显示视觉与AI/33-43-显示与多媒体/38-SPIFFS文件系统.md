@@ -256,6 +256,9 @@ esp_err_t spiffs_read_string(const char *filename, char *buf, size_t buf_size)
 
 /**
  * @brief 读写JSON配置文件示例
+ *
+ * 注：下文 JSON 中的 wifi_ssid / wifi_password 均为**示例值**，不是真实凭据，
+ *     实际使用时请替换为自己的配置。
  */
 void config_file_example(void)
 {

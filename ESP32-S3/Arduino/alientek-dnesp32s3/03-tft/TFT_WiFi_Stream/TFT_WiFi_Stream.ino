@@ -9,12 +9,13 @@
 #include <WebServer.h>
 #include <TFT_eSPI.h>
 #include <TJpg_Decoder.h>
+#include "wifi_config.h"   // 本机 WiFi 凭据，不入库；模板见 wifi_config.example.h
 
 TFT_eSPI tft = TFT_eSPI();
 WebServer server(80);
 
-const char* ssid = "L君的机械师";
-const char* password = "12345678";
+const char* ssid = WIFI_SSID;
+const char* password = WIFI_PASSWORD;
 
 uint32_t frameCount = 0;
 uint32_t lastTime = 0;
