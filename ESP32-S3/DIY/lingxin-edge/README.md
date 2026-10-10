@@ -98,10 +98,32 @@ Arduino 侧的基线同样适用：改原例程的 `ssid` / `password` 用于本
 1. `jpegBuf[200*1024]` 耗尽内部 RAM → `WebServer::begin()` 静默失败 → **ping 通但 HTTP 不通**
 2. TJpgDec 输出大端序 vs TFT_eSPI 小端解释 → **整屏偏紫**
 
-### ⬜ M1 · IDF 工程骨架（下一步）
+### ✅ M1 · IDF 工程骨架（2026-10-10 完成）
 
-把已验证的能力迁移到分层的 ESP-IDF 正式工程（`bsp / net / proto / ui / app`）。
-任务清单见 [`Lingxin/iot/docs/03-roadmap.md`](../../../../Lingxin/iot/docs/03-roadmap.md)。
+在 `firmware/esp32s3-edge/` 建立分层的 ESP-IDF 正式工程，
+实现「收帧 → 解码 → 刷屏」，并加上状态上报与断线重连。
+
+| 判据 | 实测 |
+|---|---|
+| `idf.py build` | exit 0，我方代码零 warning |
+| 连续 100 帧 | **100/100 成功**，free_heap 无变化（无泄漏），未重启 |
+| 刷屏耗时 | **127–130 ms/帧（≈7.7 FPS）**，优于 P0 的 4.7 FPS |
+| 固件体积 | 853,536 B，app 分区占用 42% |
+
+**未完成**：凭据 NVS 化、`proto/` 层 host 单测 —— 见固件 README §八。
+
+> ⚠️ 本机 `source export.sh` 在 Git Bash 下**必然失败**（环境会重新注入 `MSYSTEM`
+> 触发 IDF 的硬性拒绝）。可用通路是 `mcu-archive/.workbuddy/espidf.bat`。
+> 详见固件 README §五。
+
+### ⬜ M2 · 协议与设备管理（下一步）
+
+把「能收图的设备」变成**有身份、有契约、有状态**的网络节点：
+MQTT 主干 + `device_id` + 状态机 + 指数退避重连 + 离线队列。
+设计见 [`Lingxin/iot/docs/05-deepening-design.md`](../../../../Lingxin/iot/docs/05-deepening-design.md)。
+
+> 这次实测又碰到了同一件事：设备 IP 从 `192.168.137.134` 变成了 `192.168.137.157`，
+> 旧地址彻底失效。**这正是 M2 要解决的问题**——bridge 目前只能靠手工改 IP。
 
 **为什么接线表是地面真值**：仓库 [`pins.md`](../../pins.md) 记录的板载引脚，
 与 `TFT_WiFi_Stream` 例程实际使用的杜邦线引脚是**两套不同的方案**。
