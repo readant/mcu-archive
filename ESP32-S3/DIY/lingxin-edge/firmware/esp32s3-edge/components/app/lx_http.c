@@ -20,14 +20,27 @@
 #include "esp_system.h"
 
 #include "lx_http.h"
+#include "lx_app.h"
+#include "lx_identity.h"
 #include "lx_lcd.h"
+#include "lx_mqtt.h"
+#include "lx_state.h"
 #include "lx_wifi.h"
 
 static const char *TAG = "lx_http";
 
-#define LX_FW_VERSION   "0.1.0"
-#define LX_DEVICE_NAME  "lx-display-01"
+#define LX_FW_VERSION   "0.2.0"
 #define LX_MAX_UPLOAD   (192 * 1024)     /* 卡片实测 7~15 KB，留足冗余 */
+
+/**
+ * 设备对外显示名：优先用服务端分配的 device_id；
+ * 首次上电尚未注册时退化为 chip_id（此时它还没有"社会身份"）。
+ */
+static const char *dev_name(void)
+{
+    const char *id = lx_app_device_id();
+    return (id != NULL && id[0] != '\0') ? id : "unregistered";
+}
 
 static httpd_handle_t s_server;
 static uint32_t s_frames;
@@ -87,10 +100,11 @@ static esp_err_t root_get(httpd_req_t *req)
         "<!doctype html><html lang=\"zh\"><head><meta charset=\"utf-8\">"
         "<title>Lingxin Edge</title></head><body style=\"font-family:sans-serif\">"
         "<h2>Lingxin Edge &middot; 显示节点</h2>"
-        "<p>device: %s</p><p>ip: %s</p><p>frames: %u</p>"
-        "<p>等待 PC 端 bridge 发送识别卡片（POST /frame）…</p>"
+        "<p>device: %s</p><p>ip: %s</p><p>state: %s</p><p>frames: %u</p>"
+        "<p>等待 bridge 推送识别卡片（POST /frame），"
+        "业务主干走 MQTT（见 GET /status）…</p>"
         "</body></html>",
-        LX_DEVICE_NAME, ip, (unsigned)s_frames);
+        dev_name(), ip, lx_state_str(lx_state_get()), (unsigned)s_frames);
 
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     return httpd_resp_send(req, html, n);
@@ -101,12 +115,17 @@ static esp_err_t status_get(httpd_req_t *req)
     char ip[16];
     lx_wifi_get_ip_str(ip, sizeof(ip));
 
-    char json[512];
+    /* 结构化状态：既能回答"设备是谁、在线多久、收了多少帧"，
+     * 也覆盖 M2 新增的 MQTT 通道健康度（连接次数 / 收包 / 非法消息）。 */
+    char json[768];
     int n = snprintf(json, sizeof(json),
         "{"
         "\"device\":\"%s\","
+        "\"chip_id\":\"%s\","
         "\"fw\":\"%s\","
+        "\"state\":\"%s\","
         "\"online\":%s,"
+        "\"registered\":%s,"
         "\"ip\":\"%s\","
         "\"rssi\":%d,"
         "\"reconnects\":%u,"
@@ -114,10 +133,17 @@ static esp_err_t status_get(httpd_req_t *req)
         "\"free_heap\":%u,"
         "\"free_psram\":%u,"
         "\"frames\":%u,"
-        "\"last_ms\":%u,\"min_ms\":%u,\"max_ms\":%u"
+        "\"last_ms\":%u,\"min_ms\":%u,\"max_ms\":%u,"
+        "\"mqtt_connected\":%s,"
+        "\"mqtt_connects\":%u,"
+        "\"mqtt_rx\":%u,"
+        "\"mqtt_bad\":%u,"
+        "\"sign_events\":%u"
         "}",
-        LX_DEVICE_NAME, LX_FW_VERSION,
+        dev_name(), lx_identity_chip_id(), LX_FW_VERSION,
+        lx_state_str(lx_state_get()),
         lx_wifi_connected() ? "true" : "false",
+        lx_app_registered() ? "true" : "false",
         ip, lx_wifi_rssi(),
         (unsigned)lx_wifi_reconnect_count(),
         (long long)(esp_timer_get_time() / 1000000),
@@ -126,7 +152,12 @@ static esp_err_t status_get(httpd_req_t *req)
         (unsigned)s_frames,
         (unsigned)s_last_ms,
         (unsigned)(s_frames ? s_min_ms : 0),
-        (unsigned)s_max_ms);
+        (unsigned)s_max_ms,
+        lx_mqtt_connected() ? "true" : "false",
+        (unsigned)lx_mqtt_connect_count(),
+        (unsigned)lx_mqtt_rx_count(),
+        (unsigned)lx_mqtt_bad_msg_count(),
+        (unsigned)lx_app_sign_count());
 
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req, json, n);
@@ -202,6 +233,10 @@ static esp_err_t frame_post(httpd_req_t *req)
     if (ms < s_min_ms) s_min_ms = ms;
     if (ms > s_max_ms) s_max_ms = ms;
     ESP_LOGI(TAG, "#%u  %u B  →  显示耗时 %ums", (unsigned)s_frames, (unsigned)jlen, (unsigned)ms);
+
+    /* 卡片是整屏图，刚把顶部的状态条盖掉了——重绘回来，
+     * 保证"设备状态一眼可见"这条可观测性要求不被显示业务破坏。 */
+    lx_app_redraw_statusbar();
 
     httpd_resp_set_type(req, "text/plain");
     return httpd_resp_send(req, "OK\n", 3);
