@@ -16,16 +16,18 @@
 | **本目录**（`mcu-archive/ESP32-S3/DIY/lingxin-edge/`） | 硬件侧：ESP-IDF 固件、接线表、引脚实测、板级调试 | 硬件归硬件仓库 |
 | **`Lingxin/iot/`**（另一仓库） | 软件侧：PC 端 bridge 脚本、项目级方案与环境文档 | 软件归 Lingxin |
 
-**全部五份项目文档都在 Lingxin 侧，别在本地重建**：
+**全部六份项目文档都在 Lingxin 侧，别在本地重建**：
 
 - [`01 · 方案与架构`](../../../../Lingxin/iot/docs/01-architecture.md) —— v1 单节点方案与接口契约
 - [`02 · 开发环境`](../../../../Lingxin/iot/docs/02-environment.md) —— 环境选型与自检清单
 - [`03 · 实施计划`](../../../../Lingxin/iot/docs/03-roadmap.md) —— v2 路线（M1–M8）
 - [`04 · 版本控制约定`](../../../../Lingxin/iot/docs/04-version-control.md) —— 提交纪律与回退方法
-- [`05 · 系统深化设计`](../../../../Lingxin/iot/docs/05-deepening-design.md) —— **协议契约、设备身份、深化路线**
+- [`05 · 系统深化设计`](../../../../Lingxin/iot/docs/05-deepening-design.md) —— 协议设计动机、六个深化维度
+- [`06 · 协议参考`](../../../../Lingxin/iot/docs/06-protocol.md) —— **消息契约现状**（信封 / 主题 / 状态机 / caps）
 
 一句话方案：**算力留在 PC，S3 只做「解码 + 显示 + 提示」。**
-PC 把识别结果渲染成 240×320 的 JPEG 卡片下发，S3 解码后刷到 TFT。
+PC 把识别结果渲染成 240×320 的 JPEG 卡片下发，S3 解码后刷到 TFT；
+识别事件同时经 MQTT 广播，供显示节点与播报节点各自消费。
 
 ---
 
@@ -116,18 +118,36 @@ Arduino 侧的基线同样适用：改原例程的 `ssid` / `password` 用于本
 > 触发 IDF 的硬性拒绝）。可用通路是 `mcu-archive/.workbuddy/espidf.bat`。
 > 详见固件 README §五。
 
-### ⬜ M2 · 协议与设备管理（下一步）
+### ✅ M2 · 协议与设备管理（2026-10-10 完成）
 
-把「能收图的设备」变成**有身份、有契约、有状态**的网络节点：
-MQTT 主干 + `device_id` + 状态机 + 指数退避重连 + 离线队列。
-设计见 [`Lingxin/iot/docs/05-deepening-design.md`](../../../../Lingxin/iot/docs/05-deepening-design.md)。
+把「能收图的设备」变成**有身份、有契约、有状态**的网络节点。
+设计动机见 [`05 · 深化设计`](../../../../Lingxin/iot/docs/05-deepening-design.md)，
+契约现状见 [`06 · 协议参考`](../../../../Lingxin/iot/docs/06-protocol.md)。
 
-> 这次实测又碰到了同一件事：设备 IP 从 `192.168.137.134` 变成了 `192.168.137.157`，
-> 旧地址彻底失效。**这正是 M2 要解决的问题**——bridge 目前只能靠手工改 IP。
+**新增固件组件**
 
-**为什么接线表是地面真值**：仓库 [`pins.md`](../../pins.md) 记录的板载引脚，
-与 `TFT_WiFi_Stream` 例程实际使用的杜邦线引脚是**两套不同的方案**。
-后续所有固件开发的依据必须是实机实测的结果，不能靠推断。
+| 组件 | 职责 |
+|---|---|
+| `components/proto/` | 信封编解码 + 主题构造，与 PC 侧 Python 实现**同契约** |
+| `net/lx_identity.c` | eFuse MAC → `chip_id`；服务端分配的 `device_id` 存 NVS |
+| `net/lx_mqtt.c` | esp-mqtt 封装；**每次重连后重新订阅**；连接时声明遗嘱 LWT |
+| `net/lx_state.c` | BOOT→PROVISION→CONNECTING→ONLINE→…→OFFLINE 状态机 |
+| `app/lx_app.c` | 业务编排：引导注册 → 换身份重连 → 心跳 → 消费事件与命令 |
+
+| 判据 | 实测（COM7） |
+|---|---|
+| `idf.py build` | 零错误，固件 **1,006,704 B**，app 分区占用 50% |
+| 首次上电 | 引导注册 → 服务端分配 `lx-display-01` → 写入 NVS |
+| 重启 | 复用 NVS 身份 → `CONNECTING → ONLINE`，订阅 `event/sign` 与 `cmd/{id}/+` |
+| 接收 | 广播识别事件 55 条，`mqtt_rx=55`、`mqtt_bad=0` |
+| 遗嘱 | 硬复位 → broker 代发 `OFFLINE`，服务端即时记录；重上电自动回 `ONLINE` |
+
+**未完成**：上行离线队列（断网期间事件会丢）、设备侧按 `id` 去重。
+详见 [`03 · 实施计划`](../../../../Lingxin/iot/docs/03-roadmap.md) 的 M2 遗留项。
+
+> **为什么接线表是地面真值**：仓库 [`pins.md`](../../pins.md) 记录的板载引脚，
+> 与 `TFT_WiFi_Stream` 例程实际使用的杜邦线引脚是**两套不同的方案**。
+> 后续所有固件开发的依据必须是实机实测的结果，不能靠推断。
 
 ---
 
@@ -168,7 +188,10 @@ idf.py -p COMx flash monitor
 | SPILCD 驱动**没有图片显示函数** | 无法直接刷图 | M1 需自写 `spilcd_show_pic()`，约 40 行 |
 | GPIO 7 / 16 / 18 被 TFT 占用 | 未来加摄像头时冲突 | 加摄像头需改用板载 SPI2 引脚组（12/11/13/21/40） |
 | 设备掉线后**无恢复路径** | IP 一变 bridge 就永久失败 | M2 引入设备身份 + MQTT 重连 |
+| **同一端口上存在两个 broker** | PC 与设备各连一个，消息互不可见——**双方日志都显示"正常"** | winget 装的 Mosquitto 会注册 Windows 服务占 1883 且只听回环；本项目 broker 改用 **1884**，见 `iot/mqtt/mosquitto.dev.conf` |
+| Mosquitto 2.x **默认只监听回环** | 设备从局域网永远连不上（PC 侧却一切正常） | conf 必须写 `listener <port> 0.0.0.0` |
+| 重连后**订阅丢失** | 设备重连后静默收不到任何消息，无任何报错 | 在 `MQTT_EVENT_CONNECTED` 里重新订阅，不能只在启动时订一次 |
 
 ---
 
-*最后更新：2026-10-10 ｜ 状态：P0 完成 · 端到端链路已验证 · 下一步 M1*
+*最后更新：2026-10-10 ｜ 状态：P0 / M1 / M2 均完成并烧录验证 · 下一步 M3（语音播报）*

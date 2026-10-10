@@ -1,7 +1,9 @@
 # esp32s3-edge · Lingxin Edge 固件
 
-> ESP-IDF 正式工程。把 PC 端渲染好的 240×320 识别卡片解码后刷到板载 ST7789 屏上。
-> 对应路线图 **M1 · IDF 工程骨架**（见 `Lingxin/iot/docs/03-roadmap.md`）。
+> ESP-IDF 正式工程。把 PC 端渲染好的 240×320 识别卡片解码后刷到板载 ST7789 屏上，
+> 并作为 MQTT 网络节点上报状态、接收命令。
+> 已完成路线图 **M1 · IDF 工程骨架** 与 **M2 · 协议与设备管理**
+> （见 `Lingxin/iot/docs/03-roadmap.md`、协议契约见 `06-protocol.md`）。
 
 ---
 
@@ -15,6 +17,11 @@
 | JPEG → RGB565 流式刷屏 | `components/ui/lx_lcd.c` |
 | WiFi STA + 指数退避重连 | `components/net/lx_wifi.c` |
 | HTTP 服务（引导通道） | `components/app/lx_http.c` |
+| **协议层**：信封编解码 + 主题（与 PC 侧同契约） | `components/proto/lx_proto.c` |
+| **设备身份**：eFuse MAC → chip_id；device_id 存 NVS | `components/net/lx_identity.c` |
+| **MQTT 客户端**：重连后重订阅 + 遗嘱 LWT | `components/net/lx_mqtt.c` |
+| **状态机**：BOOT→…→OFFLINE | `components/net/lx_state.c` |
+| **业务编排**：引导注册 / 换身份 / 心跳 / 事件消费 | `components/app/lx_app.c` |
 
 ---
 
@@ -25,15 +32,16 @@ esp32s3-edge/
 ├── CMakeLists.txt
 ├── partitions.csv          # factory 约 1.9 MB，为后续 OTA 留空间
 ├── sdkconfig.defaults      # 板级参数取自官方 camera 例程的 sdkconfig
-├── main/main.c             # 启动顺序：NVS → 显示 → WiFi → HTTP
+├── main/main.c             # 启动顺序：NVS → 显示 → WiFi → 身份+MQTT → HTTP
 └── components/
     ├── bsp/                # 板级支持（复制自 01-基础例程-camera，引脚已按实测修改）
     │   ├── MYSPI/          # SPI 总线（SCLK/MOSI 在这里决定！）
     │   └── SPILCD/         # ST7789 驱动 + 新增 spilcd_show_pic
     ├── jpeg/               # ROM tjpgd 的封装（不编译 tjpgd.c）
     ├── ui/                 # 显示层：JPEG 流式解码刷屏
-    ├── net/                # 网络层：WiFi + 重连
-    └── app/                # 应用层：HTTP 端点
+    ├── proto/              # 协议层：信封 / 主题（PC 侧 Python 的同契约实现）
+    ├── net/                # 网络层：WiFi + 身份 + 状态机 + MQTT
+    └── app/                # 应用层：业务编排 + HTTP 端点
 ```
 
 ---
@@ -89,12 +97,23 @@ esp32s3-edge/
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/` | 设备信息页 |
-| GET | `/status` | JSON 状态：`device / fw / online / ip / rssi / reconnects / uptime_s / free_heap / free_psram / frames / last_ms / min_ms / max_ms` |
+| GET | `/status` | JSON 状态（见下） |
 | GET | `/health` | 存活探测 |
 | POST | `/frame` | 接收 JPEG 卡片并刷屏（`multipart/form-data`，字段名 `upload`） |
 
-`/status` 是 M2「设备可观测」的起点——它让系统第一次能回答
-「这台设备是谁、在线多久、收了多少帧、每帧花了多久」。
+`/status` 的字段分三组：
+
+- **身份**：`device`（device_id，未注册时为空）、`chip_id`、`fw`、`registered`
+- **连接**：`state`（状态机）、`online`、`ip`、`rssi`、`reconnects`、`uptime_s`
+- **资源与业务**：`free_heap`、`free_psram`、`frames`、`last_ms` / `min_ms` / `max_ms`、
+  `mqtt_connected` / `mqtt_connects` / `mqtt_rx` / `mqtt_bad` / `sign_events`
+
+它让系统第一次能回答「**这台设备是谁、在线多久、收了多少帧、出过什么错**」
+——这正是 M2「可观测」的落点。其中 `mqtt_bad` 专门统计**被拒收的消息数**
+（版本不兼容或结构非法），灰度演进时靠它观察旧设备存量。
+
+> 卡片刷屏后本页无关，但屏幕顶部的**状态条会被卡片覆盖**，
+> 因此 `POST /frame` 成功后固件会主动重绘一次状态条。
 
 ---
 
@@ -158,16 +177,25 @@ I lx_wifi: 拿到 IP: 192.168.137.50
 
 **取舍**：固定 IP 立刻见效、零依赖，但它绑在**当前热点的网段**上
 （Windows 移动热点默认 `192.168.137.0/24`）。换热点可能要改。
-更彻底的做法是设备身份 + 自动发现（mDNS / UDP 广播 / MQTT 注册），属于 **M2**——
-见 [05 · 系统深化设计 §3.2](../../../../../Lingxin/iot/docs/05-deepening-design.md)。
+
+> **M2 的进展**：设备身份（`chip_id` / `device_id`）已落地，
+> 设备不再"只是某个 IP"，服务端能持续识别同一台设备（见 §九）。
+> 但 `device_id` 目前**只解决"是谁"，不解决"在哪"** ——
+> PC 端仍靠固定 IP 找设备。用 mDNS / UDP 广播做地址自动发现仍未做，
+> 属后续可选项（MQTT 心跳不带 IP 定位语义）。
 
 > 选地址时避开网关（`.1`）与其他设备。Windows ICS 的 DHCP 在分配前会做冲突探测，
 > 所以只要该地址当下没人用，风险很低。
 
 ### 后续
 
-凭据目前仍是编译期常量。下一版改为「首次启动写入 **NVS**，之后从 NVS 读」，
-配合 M2 的配置下发接口实现在线改配 —— 那时改 WiFi 就不用重新烧录了。
+**已解决**：设备身份 `device_id` 已走「服务端分配 → 写入 NVS → 重启复用」，
+不再需要重新烧录。
+
+**未解决**：**WiFi 凭据**仍是编译期常量（`wifi_config.h`）。
+下一版做法是「首次启动写入 NVS，之后从 NVS 读」，配合 `cmd.config` 在线改配 ——
+那时改 WiFi 就不用重新烧录了。
+（注意：设备身份与 WiFi 凭据是两回事，**前者是身份，后者是入网凭证**，别混淆。）
 
 ---
 
@@ -208,4 +236,54 @@ I lx_wifi: 拿到 IP: 192.168.137.50
 刷屏 130 ms 中，实测每 **7.7 KB 条带约 6.5 ms**，而 SPI 60 MHz 传输只要约 1 ms
 —— 多出来的时间花在「每带等一次刷新完成」的同步上。改成**双缓冲流水**预计可降到 40 ms 量级。
 卡片场景不需要那么快，暂不优化。
+
+---
+
+## 九、M2 验收结果（2026-10-10 实测）
+
+**目标**：把「能收图的设备」变成有身份、有契约、有状态的网络节点。
+
+### 启动流程（实测串口日志）
+
+```
+I (1287) lx_identity: chip_id = 14c19f42de98        ← 由 eFuse MAC 派生，硬件唯一
+I (2099) lx_identity: 载入 device_id = lx-display-01 ← 重启后从 NVS 复用身份
+I (2101) lx_state:    BOOT → CONNECTING
+I (2113) lx_mqtt:     MQTT 客户端已启动 → mqtt://192.168.137.1:1884 (lwt=on)
+I (2219) lx_mqtt:     已连接 broker（第 1 次）
+I (2221) lx_mqtt:     已订阅 lingxin/event/sign (qos=1)
+I (2223) lx_mqtt:     已订阅 lingxin/cmd/lx-display-01/+ (qos=1)
+I (2223) lx_state:    CONNECTING → ONLINE
+I (7227) lx_app:      识别事件 #1: word=你好 word_id=1 conf=0.90
+```
+
+**首次上电**走的是另一条路径：以 `chip_id` 建立**引导连接** → 发 `device.register` →
+收到 `cmd.config` 回执拿到 `device_id` → **换身份重连**。
+为什么必须重连：`client_id` 与遗嘱主题都只能在**连接建立时**指定。
+（实测首次注册确实分配到了 `lx-display-01` 并写入 NVS。）
+
+| 判据 | 结果 |
+|---|---|
+| 编译 | 零 error；固件 **1,006,704 B**，app 分区占用 50% |
+| 设备身份 | ✅ 首次注册分配 `lx-display-01` 写入 NVS；重启复用同一 ID |
+| 状态机 | ✅ `BOOT → CONNECTING → ONLINE` 自动流转，屏顶状态条同步变色 |
+| 事件消费 | ✅ 收到广播识别事件 55 条，`mqtt_rx=55`、`mqtt_bad=0` |
+| 遗嘱 LWT | ✅ 硬复位 → broker 代发 `OFFLINE`，服务端即时记录；重上电自动回 `ONLINE` |
+| 结构化状态 | ✅ `GET /status` 可回答「是谁 / 在线多久 / 收了多少帧 / 出过什么错」 |
+| **离线队列** | ⬜ **未实现** —— 断网期间的识别事件会丢失（遗留项） |
+| **设备侧去重** | ⬜ **未实现** —— M3 音频播报前必须补，否则 QoS 1 重投会重复播报 |
+
+### ⚠️ 本阶段踩到的坑（都已写进代码注释）
+
+1. **重连后订阅丢失**。订阅绑定在 MQTT **会话**上，clean session 时每次重连都是新会话。
+   只在启动时订阅一次 → 设备重连后**静默收不到任何消息，且没有任何报错**。
+   修法：把订阅动作放进 `MQTT_EVENT_CONNECTED` 回调。
+2. **不能在 MQTT 回调里重启客户端**。回调跑在 MQTT 任务上下文，在其中 `stop/destroy` 会自锁。
+   修法：回调只置标志 + `xTaskNotifyGive`，由 app 任务执行真正的重连。
+3. **一台 PC 上出现了两个 broker**。winget 装的 Mosquitto 会注册 Windows 服务占 1883
+   且只监听回环；Windows 允许 `0.0.0.0:1883` 与 `127.0.0.1:1883` 并存，
+   于是 PC 脚本与设备各连一个，**双方日志都显示"正常"却永远不通**。
+   规避：本项目 broker 用 **1884**。
+4. **`/*` 出现在 C 注释里会被当成嵌套注释**（`-Werror=comment` 直接编译失败）。
+   写 `cmd/*` 这类主题通配时要改成 `cmd/<action>`。
 
