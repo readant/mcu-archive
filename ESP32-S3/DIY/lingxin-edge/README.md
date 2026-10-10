@@ -16,14 +16,16 @@
 | **本目录**（`mcu-archive/ESP32-S3/DIY/lingxin-edge/`） | 硬件侧：ESP-IDF 固件、接线表、引脚实测、板级调试 | 硬件归硬件仓库 |
 | **`Lingxin/iot/`**（另一仓库） | 软件侧：PC 端 bridge 脚本、项目级方案与环境文档 | 软件归 Lingxin |
 
-**方案、架构、开发环境、实施计划**这四份文档都在 Lingxin 侧，别在本地重建：
+**全部五份项目文档都在 Lingxin 侧，别在本地重建**：
 
-- [`Lingxin/iot/docs/01-方案与架构.md`](../../../../Lingxin/iot/docs/01-方案与架构.md)
-- [`Lingxin/iot/docs/02-开发环境.md`](../../../../Lingxin/iot/docs/02-开发环境.md)
-- [`Lingxin/iot/docs/03-实施计划.md`](../../../../Lingxin/iot/docs/03-实施计划.md)
+- [`01 · 方案与架构`](../../../../Lingxin/iot/docs/01-architecture.md) —— v1 单节点方案与接口契约
+- [`02 · 开发环境`](../../../../Lingxin/iot/docs/02-environment.md) —— 环境选型与自检清单
+- [`03 · 实施计划`](../../../../Lingxin/iot/docs/03-roadmap.md) —— v2 路线（M1–M8）
+- [`04 · 版本控制约定`](../../../../Lingxin/iot/docs/04-version-control.md) —— 提交纪律与回退方法
+- [`05 · 系统深化设计`](../../../../Lingxin/iot/docs/05-deepening-design.md) —— **协议契约、设备身份、深化路线**
 
 一句话方案：**算力留在 PC，S3 只做「解码 + 显示 + 提示」。**
-PC 把识别结果渲染成 240×320 的 JPEG 卡片，通过 `POST /frame` 下发，S3 解码后刷到 TFT。
+PC 把识别结果渲染成 240×320 的 JPEG 卡片下发，S3 解码后刷到 TFT。
 
 ---
 
@@ -33,7 +35,8 @@ PC 把识别结果渲染成 240×320 的 JPEG 卡片，通过 `POST /frame` 下�
 |---|---|---|
 | 主控板 | 正点原子 ESP32-S3 开发板（DNESP32S3） | 已有 |
 | 显示 | SPI 接口 TFT 彩屏，320×240 | 已有 |
-| 摄像头 | OV2640 / OV5640 | **无**（当前方案不需要；P5 可选加装） |
+| 音频 | ES8388 编解码器 + I2S | 板载（M3 接入） |
+| 摄像头 | OV2640 / OV5640 | **无**（当前方案不需要；M8 可选加装） |
 | 网络 | 2.4G WiFi | 板载（**不支持 5G**） |
 
 ---
@@ -44,10 +47,10 @@ PC 把识别结果渲染成 240×320 的 JPEG 卡片，通过 `POST /frame` 下�
 lingxin-edge/
 ├── README.md                    ← 本文件
 ├── docs/
-│   └── 01-wiring-and-pins.md    ← P0 阶段产出，实机接线的唯一真相源
+│   └── 01-wiring-and-pins.md    ← 实机接线的唯一真相源（P0 实测已填）
 ├── tools/
 │   └── send_test_image.py       ← 测试图生成与推送（含 --repeat 压测）
-└── firmware/                    ← ESP-IDF 工程根（P1 阶段建立）
+└── firmware/                    ← ESP-IDF 工程根（M1 建立）
 ```
 
 ---
@@ -63,29 +66,44 @@ lingxin-edge/
 - 同时提供一个 `wifi_config.example.h`（内容为占位符）入库，供他人参考；
 - 代码中以 `#include "wifi_config.h"` 引用，不得内联硬编码。
 
-Arduino 侧的 P0 基线同样适用：改原例程的 `ssid` / `password` 用于本地调试后，
+Arduino 侧的基线同样适用：改原例程的 `ssid` / `password` 用于本地调试后，
 **提交前必须还原为占位符**。
 
-> 现有的 `Arduino/alientek-dnesp32s3/03-tft/TFT_WiFi_Stream/` 是官方例程，
-> 其中凭据为教程占位值，可以直接参考其写法，但不要把自己的真实凭据写进去提交。
+> **注意区分「示例值」与「真实凭据」**：官方例程（IDF 的 WiFi 例程、阿里云三元组）
+> 里的值是正点原子随例程发放的**示例值**，应保持原样，不要改成占位符——
+> 那是过度处置，会破坏与官方例程的可对照性。只有**自己写的代码**里的真实凭据才需要外置。
+> 判定方法：与官方原包 `ESP-IDF-v5.3.x/99-资料包/4，扩展例程-IDF版.zip` 逐字节比对。
 
-完整的版本控制约定（提交前检查清单、commit 规范、回退方法）见
-[Lingxin/iot/docs/04-版本控制约定.md](../../../../Lingxin/iot/docs/04-版本控制约定.md)。
+完整的版本控制约定见
+[`Lingxin/iot/docs/04-version-control.md`](../../../../Lingxin/iot/docs/04-version-control.md)。
 
 ---
 
-## 五、待办（P0 · 硬件与链路基线）
+## 五、进度
 
-P0 的目标是**不写任何新代码**，用现成的 Arduino 例程证明硬件、接线、网络、刷屏全部正常。
+### ✅ P0 · 硬件与链路基线（2026-10-09 完成）
 
-- [ ] 安装 USB 转串口驱动，设备管理器确认 COM 口无黄色感叹号
-- [ ] 开启电脑移动热点（2.4G）
-- [ ] 烧录 `Arduino/alientek-dnesp32s3/03-tft/TFT_WiFi_Stream/`，记录屏幕显示的 IP
-- [ ] 运行 `send_image.py`，确认 TFT 能显示图片
-- [ ] 运行 `send_video.py`，记录实测帧率
-- [ ] **填写 `docs/01-接线与引脚实测.md`** ← P0 最重要的产出
+用现成的 Arduino 例程验证硬件、接线、网络、刷屏，**不写新代码**。
+实测数据已全部填入 [`docs/01-wiring-and-pins.md`](docs/01-wiring-and-pins.md)。
 
-**为什么接线表这么重要**：仓库 [`pins.md`](../../pins.md) 记录的板载引脚，
+| 检查项 | 结果 |
+|---|---|
+| 引脚 | MOSI=16 / SCLK=18 / CS=10 / DC=7，ST7789，240×320 |
+| 网络 | 连上电脑移动热点 `192.168.137.x` |
+| 刷屏 | JPEG 解码 → TFT 显示，实测吞吐 **4.7 FPS** |
+| 稳定性 | 连续推送无花屏、无重启 |
+
+**P0 暴露并修复的两个隐藏缺陷**（不实测发现不了，详见坑位表）：
+
+1. `jpegBuf[200*1024]` 耗尽内部 RAM → `WebServer::begin()` 静默失败 → **ping 通但 HTTP 不通**
+2. TJpgDec 输出大端序 vs TFT_eSPI 小端解释 → **整屏偏紫**
+
+### ⬜ M1 · IDF 工程骨架（下一步）
+
+把已验证的能力迁移到分层的 ESP-IDF 正式工程（`bsp / net / proto / ui / app`）。
+任务清单见 [`Lingxin/iot/docs/03-roadmap.md`](../../../../Lingxin/iot/docs/03-roadmap.md)。
+
+**为什么接线表是地面真值**：仓库 [`pins.md`](../../pins.md) 记录的板载引脚，
 与 `TFT_WiFi_Stream` 例程实际使用的杜邦线引脚是**两套不同的方案**。
 后续所有固件开发的依据必须是实机实测的结果，不能靠推断。
 
@@ -102,13 +120,17 @@ ESP-IDF v5.4.4 已安装在本机：
 | 激活方式 | `source /d/APP/Espressif/frameworks/esp-idf-v5.4.4/export.sh` |
 
 ```bash
-cd firmware/<工程名>
+cd firmware/esp32s3-edge
 idf.py set-target esp32s3
 idf.py build
 idf.py -p COMx flash monitor
 ```
 
-完整环境说明与**环境自检清单**见 [Lingxin/iot/docs/02-开发环境.md](../../../../Lingxin/iot/docs/02-开发环境.md)。
+> ⚠️ `idf.py` **不在系统 PATH**，必须先执行上面的 `export.sh`。
+> 另外 `C:\Users\lu\.espressif\` 下只有 `eim_gui`、**没有 tools**，别去那儿找工具链。
+
+完整环境说明与**环境自检清单**见
+[`Lingxin/iot/docs/02-environment.md`](../../../../Lingxin/iot/docs/02-environment.md)。
 
 ---
 
@@ -116,12 +138,15 @@ idf.py -p COMx flash monitor
 
 | 坑 | 后果 | 处理 |
 |---|---|---|
-| TFT `CS=10` 与 ES8388 I2S 的 `DO=10` **引脚冲突** | 加音频时屏与音频不能共存 | P3 加提示音前先为 TFT 换 CS 引脚 |
+| **静态大缓冲**（如 `jpegBuf[200*1024]`） | 内部 RAM 耗尽 → 服务起不来，且**编译不报错** | 改小缓冲或分配到 PSRAM；实测 200 KB → 64 KB 即恢复 |
+| **RGB565 字节序** | 颜色整体错乱（深色背景显示为紫色） | `tft.setSwapBytes(true)`；TJpgDec 输出为大端序 |
+| TFT `CS=10` 与 ES8388 I2S 的 `DO=10` **引脚冲突** | 加音频时屏与音频不能共存 | M3 加音频前先为 TFT 换 CS 引脚 |
 | RGB565 帧缓冲 240×320×2 ≈ **150 KB** | 未启用 PSRAM 会花屏或重启 | 确认 `sdkconfig` 中 PSRAM 已开 |
 | `ESP-IDF-v5.3.x/` 下的例程 vs 本机 **v5.4.4** | 打开旧工程触发配置迁移 | `rm sdkconfig && idf.py fullclean && idf.py set-target esp32s3` |
-| SPILCD 驱动**没有图片显示函数** | 无法直接刷图 | P1 需自写 `spilcd_show_pic()`，约 40 行 |
+| SPILCD 驱动**没有图片显示函数** | 无法直接刷图 | M1 需自写 `spilcd_show_pic()`，约 40 行 |
 | GPIO 7 / 16 / 18 被 TFT 占用 | 未来加摄像头时冲突 | 加摄像头需改用板载 SPI2 引脚组（12/11/13/21/40） |
+| 设备掉线后**无恢复路径** | IP 一变 bridge 就永久失败 | M2 引入设备身份 + MQTT 重连 |
 
 ---
 
-*最后更新：2026-10-08 ｜ 状态：P0 未开始*
+*最后更新：2026-10-10 ｜ 状态：P0 完成 · 端到端链路已验证 · 下一步 M1*

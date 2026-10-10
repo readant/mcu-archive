@@ -132,4 +132,4 @@
 
 ---
 
-*相关文档：[硬件侧 README](../README.md) ｜ [方案与架构](../../../../Lingxin/iot/docs/01-方案与架构.md)*
+*相关文档：[硬件侧 README](../README.md) ｜ [方案与架构](../../../../Lingxin/iot/docs/01-architecture.md)*
