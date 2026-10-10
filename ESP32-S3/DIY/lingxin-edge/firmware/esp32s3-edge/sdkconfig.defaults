@@ -1,0 +1,42 @@
+# =============================================================================
+# Lingxin Edge · ESP-IDF 默认配置
+# =============================================================================
+# 板级参数（Flash / PSRAM）取自同仓库官方例程 01-基础例程-camera 的 sdkconfig，
+# 那是本块正点原子 DNESP32S3 的实测地面真值，不靠推断。
+# =============================================================================
+
+CONFIG_IDF_TARGET="esp32s3"
+
+# ---- Flash：16 MB ----
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+
+# ---- PSRAM：8 MB Octal @ 80 MHz ----
+# M1 的显示链路用流式条带刷屏，并不依赖 PSRAM；
+# 但后续（音频缓冲、更大的上传体、OTA 缓存）需要，故提前与官方例程保持一致。
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_TYPE_AUTO=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_BOOT_INIT=y
+CONFIG_SPIRAM_USE_MALLOC=y
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=16384
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
+
+# ---- 分区表：自定义（factory 约 1.9 MB，为后续 OTA 预留空间）----
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# ---- FreeRTOS 时基：1 ms ----
+# 默认 100 Hz（10 ms/tick）会让刷屏等待的粒度太粗，1 ms 更适合显示与网络场景。
+CONFIG_FREERTOS_HZ=1000
+
+# ---- 任务栈 ----
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+
+# ---- HTTP 服务 ----
+CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
+CONFIG_HTTPD_MAX_URI_LEN=256
+
+# ---- 日志 ----
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y
