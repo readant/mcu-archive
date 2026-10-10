@@ -123,13 +123,51 @@ cmd //c "mcu-archive\.workbuddy\espidf.bat" -p COM10 monitor # 看串口
 
 ---
 
-## 六、凭据
+## 六、凭据与网络配置
 
 WiFi 凭据放在 `components/net/include/wifi_config.h`（**已 gitignore，永不入库**）。
 模板见同目录 `wifi_config.example.h`。
 
-> M1 先用编译期常量快速打通链路；下一版改为「首次启动写入 NVS，之后从 NVS 读」，
-> 配合 M2 的配置下发接口实现在线改配。
+### 固定 IP
+
+**问题**：DHCP 租约会变。实测同一个热点上，设备地址从 `192.168.137.134` 变成了
+`192.168.137.157` —— PC 端写死的地址直接失效，bridge 只能靠手工改 IP。
+
+**做法**：在 `wifi_config.h` 里打开静态 IP（默认用 DHCP，不定义即不变）：
+
+```c
+#define WIFI_USE_STATIC_IP      1
+#define WIFI_STATIC_IP          "192.168.137.50"
+#define WIFI_STATIC_NETMASK     "255.255.255.0"
+#define WIFI_STATIC_GATEWAY     "192.168.137.1"
+```
+
+实现要点（都在 `net/lx_wifi.c`）：
+
+- 建 netif 后**必须先 `esp_netif_dhcpc_stop()`**，否则静态地址会被 DHCP 结果覆盖；
+- `WIFI_EVENT_STA_CONNECTED` 里主动置位：静态模式下没有 DCHP 交互，
+  **不能只依赖 `GOT_IP` 事件**（实测该事件其实也会到，但两条路径都留，避免时序差异）。
+
+实测启动日志：
+
+```
+I lx_wifi: 已配置静态 IP 192.168.137.50 / 255.255.255.0，网关 192.168.137.1
+I lx_wifi: 静态 IP 生效: 192.168.137.50
+I lx_wifi: 拿到 IP: 192.168.137.50
+```
+
+**取舍**：固定 IP 立刻见效、零依赖，但它绑在**当前热点的网段**上
+（Windows 移动热点默认 `192.168.137.0/24`）。换热点可能要改。
+更彻底的做法是设备身份 + 自动发现（mDNS / UDP 广播 / MQTT 注册），属于 **M2**——
+见 [05 · 系统深化设计 §3.2](../../../../../Lingxin/iot/docs/05-deepening-design.md)。
+
+> 选地址时避开网关（`.1`）与其他设备。Windows ICS 的 DHCP 在分配前会做冲突探测，
+> 所以只要该地址当下没人用，风险很低。
+
+### 后续
+
+凭据目前仍是编译期常量。下一版改为「首次启动写入 **NVS**，之后从 NVS 读」，
+配合 M2 的配置下发接口实现在线改配 —— 那时改 WiFi 就不用重新烧录了。
 
 ---
 

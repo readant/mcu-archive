@@ -24,8 +24,37 @@ static const char *TAG = "lx_wifi";
 #define RECONNECT_MIN_MS    1000
 #define RECONNECT_MAX_MS    30000
 
+/* ---------------------------------------------------------------------------
+ * 可选：固定 IP
+ *
+ * 由 wifi_config.h 提供（不定义则用 DHCP）。IP 依赖具体的路由器/热点环境，
+ * 属于环境相关配置，和凭据一起放在 gitignored 的 wifi_config.h 中。
+ *
+ * 用法（wifi_config.h 内）：
+ *     #define WIFI_USE_STATIC_IP   1
+ *     #define WIFI_STATIC_IP       "192.168.137.50"
+ *     #define WIFI_STATIC_NETMASK  "255.255.255.0"
+ *     #define WIFI_STATIC_GATEWAY  "192.168.137.1"
+ * ------------------------------------------------------------------------- */
+#ifndef WIFI_USE_STATIC_IP
+#define WIFI_USE_STATIC_IP 0
+#endif
+
+#if WIFI_USE_STATIC_IP
+#ifndef WIFI_STATIC_IP
+#error "启用 WIFI_USE_STATIC_IP 时必须同时定义 WIFI_STATIC_IP"
+#endif
+#ifndef WIFI_STATIC_NETMASK
+#define WIFI_STATIC_NETMASK "255.255.255.0"
+#endif
+#ifndef WIFI_STATIC_GATEWAY
+#define WIFI_STATIC_GATEWAY "192.168.137.1"
+#endif
+#endif
+
 static EventGroupHandle_t  s_eg;
 static esp_timer_handle_t  s_retry_timer;
+static esp_netif_t        *s_sta_netif;
 static bool                s_connected   = false;
 static char                s_ip[16]      = "0.0.0.0";
 static int8_t              s_rssi        = 0;
@@ -51,6 +80,15 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
 
         case WIFI_EVENT_STA_CONNECTED:
             ESP_LOGI(TAG, "已关联 AP，等待分配 IP…");
+#if WIFI_USE_STATIC_IP
+            /* 静态 IP 模式下没有 DHCP 交互，GOT_IP 事件不保证送达，
+             * 这里直接按配置置位，避免上层一直空等。 */
+            snprintf(s_ip, sizeof(s_ip), "%s", WIFI_STATIC_IP);
+            s_connected  = true;
+            s_backoff_ms = RECONNECT_MIN_MS;
+            ESP_LOGI(TAG, "静态 IP 生效: %s", s_ip);
+            xEventGroupSetBits(s_eg, CONNECTED_BIT);
+#endif
             break;
 
         case WIFI_EVENT_STA_DISCONNECTED: {
@@ -106,7 +144,26 @@ esp_err_t lx_wifi_start(void)
 
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
-    esp_netif_create_default_wifi_sta();
+    s_sta_netif = esp_netif_create_default_wifi_sta();
+
+#if WIFI_USE_STATIC_IP
+    {
+        esp_netif_ip_info_t ip_info = { 0 };
+        bool parsed = (esp_netif_str_to_ip4(WIFI_STATIC_IP, &ip_info.ip) == ESP_OK)
+                   && (esp_netif_str_to_ip4(WIFI_STATIC_NETMASK, &ip_info.netmask) == ESP_OK)
+                   && (esp_netif_str_to_ip4(WIFI_STATIC_GATEWAY, &ip_info.gw) == ESP_OK);
+        if (!parsed) {
+            ESP_LOGE(TAG, "静态 IP 配置格式非法");
+            return ESP_ERR_INVALID_ARG;
+        }
+        /* 必须先停掉 DHCP 客户端，否则地址会被 DHCP 结果覆盖。
+         * 返回值可忽略：此处可能本来就是 STOPPED 状态。 */
+        esp_netif_dhcpc_stop(s_sta_netif);
+        ESP_ERROR_CHECK(esp_netif_set_ip_info(s_sta_netif, &ip_info));
+        ESP_LOGI(TAG, "已配置静态 IP %s / %s，网关 %s",
+                 WIFI_STATIC_IP, WIFI_STATIC_NETMASK, WIFI_STATIC_GATEWAY);
+    }
+#endif
 
     wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&init_cfg));
