@@ -1,5 +1,11 @@
 @echo off
-chcp 65001 >nul
+rem Intentionally NOT calling "chcp 65001" here.
+rem With UTF-8 code page, Windows returns ENGLISH device names
+rem ("Generic USB Hub", "USB Root Hub (USB 3.0)"), which reads worse in a
+rem Chinese report. The system default code page keeps names localized, and
+rem PowerShell 5.1 still prints Chinese correctly.
+rem If Chinese ever shows as garbage on your machine, uncomment the next line:
+rem chcp 65001 >nul
 setlocal EnableExtensions
 title CH340 Driver Diagnostic (Read-Only)
 

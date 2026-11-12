@@ -48,6 +48,14 @@ $script:Errors = New-Object System.Collections.ArrayList
 $script:Warns  = New-Object System.Collections.ArrayList
 $script:Infos  = New-Object System.Collections.ArrayList
 
+# 结论段要用到的汇总值。先给安全默认值：某些章节（如找不到 setupapi.dev.log）会整节跳过，
+# 届时这些变量不会被赋值，结论段若直接读取会报错。
+$script:MaxDriverAge     = 0
+$script:OldestDriver     = $null
+$script:ReinstallAll     = @()
+$script:ReinstallRelated = @()
+$script:ErrMarkCount     = 0
+
 $script:IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
 # ============================================================
@@ -330,6 +338,9 @@ try {
         }
     }
 
+    # 当前在用设备的实例 ID 集合：后续用来判断"某条历史问题是否与现在这块板子有关"
+    $presentIds = @($snap.Present | ForEach-Object { $_.InstanceId.ToUpperInvariant() })
+
     # ========================================================
     # 3. 幽灵设备
     # ========================================================
@@ -359,6 +370,9 @@ try {
     Write-Info '阈值为经验值（CH341SER 版本线：3.4=2014 / 3.5=2020 / 3.8=2022 / 3.9=2023 / 4.0=2026），最终以官网最新版为准'
 
     $checkedAny = $false
+    # 供结论段使用：记录最老的驱动年龄，用来判断"值不值得现在动它"
+    $script:MaxDriverAge = 0
+    $script:OldestDriver  = $null
     foreach ($dev in $snap.Present) {
         $rawDate = Get-DevProp $dev.InstanceId 'DEVPKEY_Device_DriverDate'
         $ver     = Get-DevProp $dev.InstanceId 'DEVPKEY_Device_DriverVersion'
@@ -372,6 +386,10 @@ try {
         $checkedAny = $true
 
         $ageYears = [int][math]::Floor(((Get-Date) - $dt).TotalDays / 365)
+        if ($ageYears -gt $script:MaxDriverAge) {
+            $script:MaxDriverAge = $ageYears
+            $script:OldestDriver  = "$ver / $($dt.ToString('yyyy-MM-dd'))"
+        }
 
         if ($ageYears -ge 8) {
             Add-Warn "$nm → 驱动为 $($dt.ToString('yyyy-MM-dd')) 版本（$ver），距今约 $ageYears 年"
@@ -498,19 +516,42 @@ try {
             }
         }
 
+        $script:ReinstallAll     = @()
+        $script:ReinstallRelated = @()
+        $script:ErrMarkCount     = 0
+
         if ($reinstallHits.Count -gt 0) {
-            $uniq = @($reinstallHits | Sort-Object -Unique)
-            Add-Warn "安装日志（含历史）中有 $($uniq.Count) 个设备实例被标记 Needs Reinstall"
-            foreach ($u in $uniq) { Write-Host "      - $u" -ForegroundColor Yellow }
-            Write-Info '含义：该实例的驱动绑定处于半失败状态。处理方式：卸载该设备并勾选「删除驱动程序软件」，再重新插拔'
-            Write-Info '若这些实例与当前在用设备不重合、且在用设备状态正常，可视为历史遗留，不影响使用'
+            $uniq    = @($reinstallHits | Sort-Object -Unique)
+            # 关键判断：这些实例里有没有就是你现在插着的那块板子。
+            # 有 → 真要处理；没有 → 只是以前插过的设备留下的痕迹，不用管。
+            $related = @($uniq | Where-Object { $presentIds -contains $_.ToUpperInvariant() })
+            $script:ReinstallAll     = $uniq
+            $script:ReinstallRelated = $related
+
+            if ($related.Count -eq 0) {
+                Add-Warn "安装日志里有 $($uniq.Count) 个实例被标记 Needs Reinstall，但都不是当前在用的设备"
+            } else {
+                Add-Warn "安装日志里有 $($related.Count) 个当前在用设备被标记 Needs Reinstall"
+            }
+            foreach ($u in $uniq) {
+                $tag = $(if ($presentIds -contains $u.ToUpperInvariant()) { '   ← 当前在用设备' } else { '   （历史设备，已拔掉）' })
+                Write-Host "      - $u$tag" -ForegroundColor Yellow
+            }
+            if ($related.Count -eq 0) {
+                Write-Info '说明：这些是以前插过的板子留下的记录，与现在这块无关，不需要处理'
+            } else {
+                Write-Info '处理方式：设备管理器 → 卸载该设备（勾选「删除驱动程序软件」）→ 重新插拔让它重装'
+            }
         }
+
         if ($errorHits.Count -gt 0) {
             $uniqErr = @($errorHits | Sort-Object -Unique)
-            Add-Warn "安装日志（含历史）中检出 $($uniqErr.Count) 处 !!! 错误标记"
+            $script:ErrMarkCount = $uniqErr.Count
+            Add-Warn "安装日志里有 $($uniqErr.Count) 处 !!! 错误标记（历史记录）"
             foreach ($e in @($uniqErr | Select-Object -Last 5)) {
                 Write-Host "      - $e" -ForegroundColor Yellow
             }
+            Write-Info '这类错误多来自以前卸载 / 重装驱动时的失败尝试，无法对应到具体设备；若当前设备状态正常，可以不管'
         }
         if ($reinstallHits.Count -eq 0 -and $errorHits.Count -eq 0) {
             Write-Ok '安装日志中未发现 Needs Reinstall 或 !!! 错误'
@@ -709,34 +750,106 @@ try {
     elseif ($script:Warns.Count -gt 0)   { $exitCode = 1 }
     else                                 { $exitCode = 0 }
 
-    Write-Host "  阻断性问题: $($script:Errors.Count)    风险提示: $($script:Warns.Count)    环境信息: $($script:Infos.Count)"
+    # ---------- 第一段：直接回答「能不能正常用」 ----------
+    # 前面 9 节都是证据，这一段才是结论。新手只看得懂这一段也够用。
+    $presentTotal = $snap.Present.Count
+    $presentOkCnt = @($snap.Present | Where-Object { $_.Status -eq 'OK' }).Count
+    $portUsable   = ($mappedPresent.Count -gt 0 -and $missing.Count -eq 0)
 
+    Write-Host ''
+    Write-Host '  ▍能不能正常用' -ForegroundColor Cyan
+    Write-Host ''
+
+    if ($presentTotal -eq 0) {
+        Write-Host '  【现在没检测到设备】' -ForegroundColor Yellow
+        Write-Host '  板子没插，或者插了但没被系统认出来。'
+        Write-Host '  如果是后者，按这个顺序试：换一根确认能传数据的 USB 线（有些线只供电）'
+        Write-Host '  → 换一个主板后置 USB 口 → 换一块已知能用的板子。驱动放到最后再怀疑。'
+    }
+    elseif ($script:Errors.Count -gt 0) {
+        Write-Host '  【不能正常使用】' -ForegroundColor Red
+        Write-Host '  设备有阻断性问题，按下面「阻断性问题」清单逐条处理。'
+    }
+    elseif ($presentOkCnt -eq $presentTotal -and $portUsable -and $script:Warns.Count -eq 0) {
+        Write-Host '  【可以正常使用】' -ForegroundColor Green
+        Write-Host '  设备、驱动、端口映射全部正常，没有发现问题。'
+    }
+    elseif ($presentOkCnt -eq $presentTotal -and $portUsable) {
+        Write-Host '  【可以正常使用】' -ForegroundColor Green
+        Write-Host "  设备状态正常，端口可用，现在就能烧录 / 通信。下面 $($script:Warns.Count) 条提示不影响当前使用。"
+    }
+    else {
+        Write-Host '  【可能无法正常使用】' -ForegroundColor Yellow
+        Write-Host '  设备状态或端口映射有异常，按下面的清单排查。'
+    }
+
+    # ---------- 阻断性问题清单（必须处理） ----------
     if ($script:Errors.Count -gt 0) {
         Write-Host ''
-        Write-Host '  ▼ 阻断性问题（会导致设备不可用）' -ForegroundColor Red
+        Write-Host '  ▼ 阻断性问题' -ForegroundColor Red
         $i = 1
         foreach ($x in $script:Errors) { Write-Host "   $i. $x"; $i++ }
     }
+
+    # ---------- 第二段：每条提示到底要不要紧 ----------
     if ($script:Warns.Count -gt 0) {
         Write-Host ''
-        Write-Host '  ▼ 风险提示（可能影响稳定性）' -ForegroundColor Yellow
-        $i = 1
-        foreach ($x in $script:Warns) { Write-Host "   $i. $x"; $i++ }
-    }
-    if ($script:Errors.Count -eq 0 -and $script:Warns.Count -eq 0) {
-        Write-Host ''
-        Write-Ok '未发现异常。设备、驱动、端口映射均正常。'
+        Write-Host '  ▍这几条提示要不要紧' -ForegroundColor Cyan
+        $n = 0
+
+        if ($script:MaxDriverAge -ge 8) {
+            $n++
+            Write-Host ''
+            Write-Host "  $n. 驱动是 $($script:MaxDriverAge) 年前的（$($script:OldestDriver)）"
+            if ($presentOkCnt -eq $presentTotal -and $portUsable) {
+                Write-Host '     现在不用管。设备工作正常，老驱动只要还能用就不必去动它。'
+                Write-Host '     只有当你真的遇到「烧录到一半断开」或「串口时有时无」时，才去官网换新版。'
+            } else {
+                Write-Host '     建议处理：设备当前状态已经不对，老驱动是常见原因之一。'
+                Write-Host '     去 https://www.wch.cn/downloads/CH341SER_EXE.html 下载最新版覆盖安装。'
+            }
+        }
+
+        if ($script:ReinstallAll.Count -gt 0) {
+            $n++
+            Write-Host ''
+            Write-Host "  $n. 安装日志里 $($script:ReinstallAll.Count) 条「需要重装驱动」的记录"
+            if ($script:ReinstallRelated.Count -eq 0) {
+                Write-Host '     现在不用管。这些记录对应的都不是你现在插着的这块板子，'
+                Write-Host '     是以前插过的设备留下的痕迹，不影响使用。'
+            } else {
+                Write-Host "     需要处理：其中 $($script:ReinstallRelated.Count) 条对应你现在插着的设备。"
+                Write-Host '     做法：设备管理器 → 找到这个设备 → 右键卸载 → 勾选「删除驱动程序软件」'
+                Write-Host '     → 拔掉再插上，让系统重新安装一遍。'
+            }
+        }
+
+        if ($script:ErrMarkCount -gt 0) {
+            $n++
+            Write-Host ''
+            Write-Host "  $n. 安装日志里 $($script:ErrMarkCount) 处安装错误"
+            Write-Host '     现在不用管。这是以前卸载或重装驱动失败留下的记录，'
+            Write-Host '     无法对应到具体设备；只要现在的设备状态正常，就与它无关。'
+        }
+
+        # 兜底：还有没被上面解释到的提示，原文列出，不丢信息
+        if ($n -lt $script:Warns.Count) {
+            Write-Host ''
+            Write-Host '  其余提示（详见对应章节）：' -ForegroundColor Yellow
+            foreach ($x in $script:Warns) { Write-Host "    · $x" -ForegroundColor DarkGray }
+        }
     }
 
-    # 全绿但实际仍不可用时给出出口，避免「查不出问题就没下文」
-    if ($script:Errors.Count -eq 0) {
-        Write-Host ''
-        Write-Host '  ▼ 若报告全绿但实际仍不可用，按症状对照' -ForegroundColor DarkGray
-        Write-Host '    · 打不开端口       → 端口被其他软件（串口助手 / IDE / 另一个烧录窗口）独占' -ForegroundColor DarkGray
-        Write-Host '    · 能打开但无数据   → 波特率不匹配 / TX-RX 接反 / 板子未上电 / 固件未运行' -ForegroundColor DarkGray
-        Write-Host '    · 烧录中途断开     → 优先怀疑 USB 线材、Hub 供电、驱动版本过旧' -ForegroundColor DarkGray
-        Write-Host '    · 时好时坏         → 换主板后置 USB 口，避开前置面板与 Hub' -ForegroundColor DarkGray
-    }
+    Write-Host ''
+    Write-Host "  统计：阻断性问题 $($script:Errors.Count) · 风险提示 $($script:Warns.Count) · 环境信息 $($script:Infos.Count)" -ForegroundColor DarkGray
+
+    # ---------- 第三段：真出问题时的排查顺序 ----------
+    Write-Host ''
+    Write-Host '  ▍如果报告说「能正常用」但实际还是不行，按症状查' -ForegroundColor DarkGray
+    Write-Host '    · 打不开端口       → 被别的软件占着（串口助手 / IDE / 另一个烧录窗口）' -ForegroundColor DarkGray
+    Write-Host '    · 能打开但没数据   → 波特率不匹配 / TX-RX 接反 / 板子没上电 / 固件没在跑' -ForegroundColor DarkGray
+    Write-Host '    · 烧录中途断开     → 先换 USB 线，再换主板后置口，最后才查驱动版本' -ForegroundColor DarkGray
+    Write-Host '    · 时好时坏         → 换主板后置口，避开前置面板和 USB Hub' -ForegroundColor DarkGray
 
     Write-Host ''
     Write-Host '  官方驱动: https://www.wch.cn/downloads/CH341SER_EXE.html'
