@@ -36,6 +36,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\CH340_Diagnostic.ps1 -NoPa
 
 # 自定义日志目录
 powershell -NoProfile -ExecutionPolicy Bypass -File .\CH340_Diagnostic.ps1 -LogDir D:\diag
+
+# 只要结论、不输出原始数据附录
+powershell -NoProfile -ExecutionPolicy Bypass -File .\CH340_Diagnostic.ps1 -NoAppendix
 ```
 
 **退出码**：`0` 无问题 · `1` 有风险提示 · `2` 有阻断性问题 · `3` 脚本自身异常中断
@@ -49,7 +52,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\CH340_Diagnostic.ps1 -LogD
 | 1 | 运行环境 | `Win32_OperatingSystem` | 系统版本、Build、是否管理员（决定后两项能否读到） |
 | 2 | 在用设备 | `Get-PnpDevice`（`VID_1A86`） | 插着的 CH34x 有几块、状态、`CM_PROB_*` 问题码 |
 | 3 | 幽灵设备 | `Present=False` 的记录 | 「设备管理器里明明有 3 个 CH340」与实际连接数为何不符 |
-| 4 | 驱动时效 | `DEVPKEY_Device_DriverDate` | 实际生效的驱动有多老（不是驱动包，是设备正在用的那个） |
+| 4 | 驱动时效 + 二进制清点 | `DEVPKEY_Device_DriverDate` + `drivers` 目录 | 实际生效的驱动有多老；`drivers` 里是否残留历史版本的 `CH34*.SYS` |
 | 5 | 已安装驱动包 | `pnputil /enum-drivers` | 系统里有几份 ch341ser、版本、签名者、是否多版本并存 |
 | 6 | 安装历史 | `%SystemRoot%\INF\setupapi.dev.log` | `Needs Reinstall`、`!!!` 错误——驱动安装失败的唯一权威证据 |
 | 7 | 挂载拓扑 | `DEVPKEY_Device_Parent` 逐级上溯 | 主板直出还是经 Hub 级联（Hub 供电是掉线高发原因） |
@@ -72,6 +75,32 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\CH340_Diagnostic.ps1 -LogD
 3. **如果报告说能正常用但实际不行** —— 按症状给排查顺序（打不开 / 没数据 / 中途断开 / 时好时坏）
 
 设计意图：诊断工具最容易犯的错是「输出一堆指标却不说结论」。本工具宁可少报，也要把「所以你该不该动手」讲清楚。
+
+### 原始数据附录（供 AI 分析）
+
+正文各节是**给人看的摘要**，末尾附录是**给机器看的原始证据**。默认输出，加 `-NoAppendix` 可关闭。
+
+| 段 | 内容 |
+|---|---|
+| `[A]` 环境 | OS / Build / 架构 / PowerShell / 是否管理员 / UI 语言 / 控制台代码页 |
+| `[B]` 设备全部属性 | 每台 CH34x 的**全部** DEVPKEY，未筛选。数组会展开（`VID_1A86&PID_7523&REV_0264 \| VID_1A86&PID_7523`），字节数组给前 16 字节 hex |
+| `[C]` 注册表 | `Enum` 与 `Device Parameters` 下所有键值，含 `ConfigFlags`、`UpperFilters`、`PortName`、`SymbolicName` |
+| `[D]` 服务与文件 | `CH341SER_A64` / `serenum` 的 Start·Type·ErrorControl·ImagePath；`drivers` 下全部 `CH34*` 文件的版本与时间 |
+| `[D2]` 清点结论 | 多份驱动文件时指明服务实际引用哪一份，其余标为残留 |
+| `[E]` pnputil 原文 | CH34x 相关驱动包完整块，不按字段名筛选（避免中英文字段名差异导致漏行） |
+| `[F]` setupapi 原文 | 最近 3 次 CH34x 安装事务；最新一次完整输出，其余保留关键行 |
+| `[G]` 命中行号 | `Needs Reinstall` / `!!!` 的原始行 + 日志行号，可对照原文件定位 |
+
+设计意图：**AI 判断问题需要原始值，不需要我的判断**。所以附录不做筛选、不做缩写、不做总结。
+
+把结论段和附录一起贴给 AI，它拿到的证据与人完全相同。
+
+### 附录里刻意做了两处「翻译」
+
+原始数据不一定等于可判断的数据，这两处必须解释，否则会误导：
+
+1. **`Device Status: 0x01806400 [0x01 - 0xc0000493]`** —— 这是位标志，`0x400`(DN_STARTED) + `0x2000`(DN_DRIVER_LOADED) 都在，是**正常**状态。附录会显式标注 `→ 正常：已启动、驱动已加载`。
+2. **`exit(0xe000020e)`** —— `0xE000020E` 是 `ERROR_DI_DO_DEFAULT`（交默认安装器处理），**不是失败**。早期版本把它当错误报出来，会让人误以为驱动装坏了。
 
 ---
 
@@ -132,3 +161,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\CH340_Diagnostic.ps1 -LogD
 | 结论只有「阻断性问题 0 / 风险提示 3」 | 看完不知道到底该不该动手 | 新增三段结论：能不能用 → 每条提示要不要紧 → 症状排查顺序 |
 | `Needs Reinstall` 一律报为问题 | 历史记录与当前故障混在一起 | 与当前在用设备的实例 ID 比对，无关的明确标「历史设备，已拔掉」 |
 | BAT 里 `chcp 65001` | 设备名被切成英文（`Generic USB Hub`），中文报告可读性下降 | 去掉该行，保持本地化设备名；需要时可在 BAT 内放开注释恢复 |
+| 附录里显示 `System.String[]` | PowerShell 未展开数组，AI 拿到这个等于没有信息 | `Format-PropValue` 展开为 `a \| b`；字节数组输出前 16 字节 hex |
+| setupapi 的 `exit(0xe000020e)` 被当失败 | `0xE000020E` 是 `ERROR_DI_DO_DEFAULT`（交给默认安装器），属正常返回 | 显式排除该值，并补充事务级 `[Exit status: SUCCESS]` |
+| `Device Status: 0x01806400` 被当成错误码 | 它其实是「已启动 + 驱动已加载」的正常位组合 | 解析位标志并标注 `→ 正常：已启动、驱动已加载` |
+| 只看 `pnputil` 版本号判断驱动旧 | 设备实际加载的可能是另一份文件 | 第 2 节取 `DEVPKEY_Device_DriverDate`，第 4 节清点 `drivers` 下全部 `CH34*` 文件 |

@@ -20,6 +20,10 @@
 .PARAMETER LogDir
     自定义日志目录，默认为脚本目录下的 logs\
 
+.PARAMETER NoAppendix
+    不输出末尾的「原始数据附录」。默认会输出——该段是给 AI 分析和深度排查用的，
+    人可跳过，日志里保留完整副本。
+
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File .\CH340_Diagnostic.ps1
 
@@ -30,7 +34,8 @@
 [CmdletBinding()]
 param(
     [switch]$NoPause,
-    [string]$LogDir
+    [string]$LogDir,
+    [switch]$NoAppendix
 )
 
 $ErrorActionPreference = 'Continue'
@@ -43,6 +48,7 @@ $ProgressPreference    = 'SilentlyContinue'
 $scriptDir = $PSScriptRoot
 if (-not $scriptDir) { $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path }
 if (-not $LogDir)    { $LogDir    = Join-Path $scriptDir 'logs' }
+$sysRoot = $(if ($env:SystemRoot) { $env:SystemRoot } else { 'C:\Windows' })
 
 $script:Errors = New-Object System.Collections.ArrayList
 $script:Warns  = New-Object System.Collections.ArrayList
@@ -55,6 +61,12 @@ $script:OldestDriver     = $null
 $script:ReinstallAll     = @()
 $script:ReinstallRelated = @()
 $script:ErrMarkCount     = 0
+$script:DriversFileCount = 0
+
+# 附录要用到的原始数据，各章节顺手留档，避免重复查询
+$script:PnpCh34Blocks      = @()
+$script:SetupApiCh34Blocks = @()
+$script:HitLines           = @()
 
 $script:IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
@@ -176,6 +188,18 @@ function Get-PortNameFromRegistry {
     } catch { return $null }
 }
 
+# 读取设备 Enum 注册表项下的单个值。
+# ConfigFlags / UpperFilters / HardwareID 这些关键信息只存在于注册表，
+# DEVPKEY 里拿不全（尤其 ConfigFlags 直接指示 FAILEDINSTALL）。
+function Get-EnumRegValue {
+    param([string]$InstanceId, [string]$Name)
+    if (-not $InstanceId -or $InstanceId -notmatch '^USB\\') { return $null }
+    try {
+        $p = Get-ItemProperty -LiteralPath ("HKLM:\SYSTEM\CurrentControlSet\Enum\" + $InstanceId) -Name $Name -ErrorAction Stop
+        return $p.$Name
+    } catch { return $null }
+}
+
 # 沿父设备链向上追溯，用于判断「主板直出」还是「经 Hub 级联」
 function Get-ParentChain {
     param([string]$InstanceId, [int]$MaxDepth = 3)
@@ -203,6 +227,42 @@ function Convert-ToDate {
             [Globalization.CultureInfo]::InvariantCulture,
             [Globalization.DateTimeStyles]::None, [ref]$d)) { return $d }
     return $null
+}
+
+# 把属性值格式化成一行可读文本。
+# 关键：DEVPKEY / 注册表里的多字符串值在 PowerShell 中是 string[]，
+# 直接插值只会得到 "System.String[]" —— AI 拿到这个等于没有信息，必须展开。
+function Format-PropValue {
+    param($Value)
+    if ($null -eq $Value) { return '(null)' }
+    if ($Value -is [string]) { return $Value }
+    if ($Value -is [System.Array]) {
+        if ($Value.Count -eq 0) { return '(empty)' }
+        if ($Value[0] -is [byte]) {
+            $head = ($Value | Select-Object -First 16 | ForEach-Object { ([byte]$_).ToString('x2') }) -join ' '
+            $more = $(if ($Value.Count -gt 16) { " … (共 $($Value.Count) 字节)" } else { '' })
+            return "byte[$($Value.Count)]: $head$more"
+        }
+        return ($Value -join ' | ')
+    }
+    return [string]$Value
+}
+
+# 把 setupapi 的 "Device Status: 0x01806400 [0x01 - 0xc0000493]" 翻译成可判断的形式。
+# 0x01806400 含 DN_STARTED(0x400) + DN_DRIVER_LOADED(0x2000)，是正常态；
+# 不解释就会被人当成错误码。未收录的位组合只报告原始值，不做臆测。
+function Format-DeviceStatus {
+    param([string]$Line)
+    if ($Line -match 'Device Status:\s*0x([0-9A-Fa-f]{8})\s*\[0x([0-9A-Fa-f]+)\s*-\s*0x([0-9A-Fa-f]+)\]') {
+        $flags   = [Convert]::ToInt64($Matches[1], 16)
+        $codeSeg = [Convert]::ToInt64($Matches[2], 16)
+        $status  = $Matches[3]
+        $started = [bool]($flags -band 0x00000400)
+        $loaded  = [bool]($flags -band 0x00002000)
+        $verdict = $(if ($started -and $loaded -and $codeSeg -eq 1) { '正常：已启动、驱动已加载' } else { '需关注：未完全启动' })
+        return ("0x{0}  started={1} driverLoaded={2} codeSegment=0x{3:x} ntstatus=0x{4}  → {5}" -f $Matches[1], $started, $loaded, $codeSeg, $status, $verdict)
+    }
+    return $Line.Trim()
 }
 
 # ============================================================
@@ -320,17 +380,45 @@ try {
                 Write-Ok '设备状态正常，无问题码'
             }
 
-            $ver  = Get-DevProp $dev.InstanceId 'DEVPKEY_Device_DriverVersion'
-            $date = Get-DevProp $dev.InstanceId 'DEVPKEY_Device_DriverDate'
-            $prov = Get-DevProp $dev.InstanceId 'DEVPKEY_Device_DriverProvider'
-            $loc  = Get-DevProp $dev.InstanceId 'DEVPKEY_Device_LocationInfo'
-            $com  = Get-PortNameFromRegistry $dev.InstanceId
+            $ver   = Get-DevProp $dev.InstanceId 'DEVPKEY_Device_DriverVersion'
+            $date  = Get-DevProp $dev.InstanceId 'DEVPKEY_Device_DriverDate'
+            $prov  = Get-DevProp $dev.InstanceId 'DEVPKEY_Device_DriverProvider'
+            $loc   = Get-DevProp $dev.InstanceId 'DEVPKEY_Device_LocationInfo'
+            $com   = Get-PortNameFromRegistry $dev.InstanceId
+            $infP  = Get-DevProp $dev.InstanceId 'DEVPKEY_Device_DriverInfPath'
+            $svcN  = Get-DevProp $dev.InstanceId 'DEVPKEY_Device_Service'
+            $instD = Get-DevProp $dev.InstanceId 'DEVPKEY_Device_InstallDate'
+            $arrD  = Get-DevProp $dev.InstanceId 'DEVPKEY_Device_LastArrivalDate'
+            $hwid  = Get-EnumRegValue $dev.InstanceId 'HardwareID'
+            $upper = Get-EnumRegValue $dev.InstanceId 'UpperFilters'
+            $cfg   = Get-EnumRegValue $dev.InstanceId 'ConfigFlags'
 
             Write-Field '驱动版本'   $ver
             Write-Field '驱动日期'   $date
             Write-Field '驱动提供者' $prov
+            Write-Field '驱动 INF'   $infP
+            Write-Field '驱动服务'   $svcN
+            Write-Field '硬件 ID'    (@($hwid) -join ' ')
+            Write-Field '上层过滤'   (@($upper) -join ' ')
             Write-Field '物理位置'   $loc
             Write-Field 'COM 口'     $com
+            Write-Field '安装时间'   $instD
+            Write-Field '最近插入'   $arrD
+
+            # ConfigFlags 是注册表层面的「设备状态标记」，比翻日志更快定位安装失败
+            if ($null -ne $cfg) {
+                $cfgInt   = [int]$cfg
+                $cfgFlags = @()
+                if ($cfgInt -band 0x01) { $cfgFlags += 'DISABLED（设备被禁用）' }
+                if ($cfgInt -band 0x02) { $cfgFlags += 'REMOVED（已不在位）' }
+                if ($cfgInt -band 0x20) { $cfgFlags += 'REINSTALL（需重装驱动）' }
+                if ($cfgInt -band 0x40) { $cfgFlags += 'FAILEDINSTALL（安装失败）' }
+                if ($cfgFlags.Count -gt 0) {
+                    Add-Error "ConfigFlags=$cfgInt → $($cfgFlags -join ' / ')"
+                } else {
+                    Write-Field '配置标志' "$cfgInt（正常）"
+                }
+            }
 
             if ($dev.Status -ne 'OK' -and (-not $prob -or $prob -eq 'CM_PROB_NONE')) {
                 Add-Warn "$name → 状态为 $($dev.Status)，但未报告问题码，建议重启后再测"
@@ -404,6 +492,26 @@ try {
         Write-Warn '未能读取任一在用设备的驱动日期'
     }
 
+    # 驱动二进制清点：drivers 目录里有几份 CH34*。
+    # 正常只需 1 份（服务 ImagePath 指向的那个）。多份是"装了新版仍走旧版"的常见物证，
+    # 也是历史卸载失败（setupapi 里那条 Error uninstalling OEM INF）的直接后果。
+    $drvRoot = Join-Path $sysRoot 'System32\drivers'
+    $drvList = @(Get-ChildItem -LiteralPath $drvRoot -Filter 'CH34*' -File -ErrorAction SilentlyContinue)
+    Write-Host ''
+    if ($drvList.Count -eq 0) {
+        Add-Warn 'drivers 目录里未找到任何 CH34* 驱动文件（服务将无法启动）'
+    } elseif ($drvList.Count -eq 1) {
+        Write-Ok "驱动二进制：$($drvList[0].Name)（1 份，正常）"
+        Write-Host "     FileVersion=$($drvList[0].VersionInfo.FileVersion)  修改时间=$($drvList[0].LastWriteTime.ToString('yyyy-MM-dd'))" -ForegroundColor DarkGray
+    } else {
+        Add-Warn "drivers 目录里有 $($drvList.Count) 份 CH34* 驱动文件（正常只需 1 份）"
+        $script:DriversFileCount = $drvList.Count
+        foreach ($f in $drvList) {
+            Write-Host ("      - {0,-16} FileVersion={1,-8} {2}" -f $f.Name, $f.VersionInfo.FileVersion, $f.LastWriteTime.ToString('yyyy-MM-dd')) -ForegroundColor Yellow
+        }
+        Write-Info '多份多为历史卸载残留，一般不影响使用；但会让"当前到底用哪个版本"难以判断，也是升级后行为没变的常见原因'
+    }
+
     # ========================================================
     # 5. 已安装驱动包
     # ========================================================
@@ -421,18 +529,18 @@ try {
         }
         if ($cur.Count) { $blocks += ,$cur }
 
-        # 字段名兼容中英双语；用「类名」可同时覆盖「类名」与「类名称」
-        $fieldRegex = '发布名称|原始名称|提供程序|类名|类 GUID|驱动程序版本|签名者|' +
-                      'Published Name|Original Name|Provider|Class Name|Class GUID|Driver Version|Signer'
-
+        # 整块原样输出，不再按字段名筛选。
+        # 理由：① 中英文系统的字段名不同（「类名」vs「类名称」），筛选必漏行；
+        #       ② AI 分析要的是完整块，筛过的摘要会丢证据。
         foreach ($blk in $blocks) {
             $joined = ($blk -join [Environment]::NewLine)
             if ($joined -notmatch 'ch34|CH34|wch|WCH|沁恒') { continue }
             $pkgCount++
+            $script:PnpCh34Blocks += ,$blk
             Write-Host ''
             Write-Host "  ── 驱动包 #$pkgCount" -ForegroundColor Cyan
             foreach ($line in $blk) {
-                if ($line -match $fieldRegex) { Write-Host "     $($line.Trim())" }
+                if ($line.Trim()) { Write-Host "     $($line.Trim())" }
             }
         }
 
@@ -452,7 +560,6 @@ try {
     # 6. 驱动安装历史（setupapi.dev.log）
     # ========================================================
     Write-Section 6 $SectionTotal '驱动安装历史（setupapi.dev.log）'
-    $sysRoot  = $(if ($env:SystemRoot) { $env:SystemRoot } else { 'C:\Windows' })
     $setupLog = Join-Path $sysRoot 'INF\setupapi.dev.log'
 
     if (-not (Test-Path -LiteralPath $setupLog)) {
@@ -483,6 +590,8 @@ try {
         $ch34Blocks = @($gblocks | Where-Object { (($_ -join "`n") -match 'VID_1A86|ch34|CH34') })
         if ($ch34Blocks.Count -gt 0) {
             $recent = @($ch34Blocks | Select-Object -Last 5)
+            # 附录输出最近 3 个原始块，够 AI 还原一次完整安装过程
+            $script:SetupApiCh34Blocks = @($ch34Blocks | Select-Object -Last 3)
             Write-Host "  最近 $($recent.Count) 个与 CH34x 相关的安装事务：" -ForegroundColor DarkGray
         } else {
             $recent = @($gblocks | Select-Object -Last 5)
@@ -491,6 +600,43 @@ try {
         foreach ($blk in $recent) {
             $head = (($blk | Select-Object -First 1) -replace '^>>>\s*', '')
             Write-Host "    · $head"
+
+            # 时间戳：判断"什么时候装的"，是还原经过的关键
+            foreach ($sl in @($blk | Where-Object { $_ -match 'Section start\s+(\S+\s+\S+)' })) {
+                if ($sl -match 'Section start\s+(\S+\s+\S+)') {
+                    Write-Host "        时间  $($Matches[1])" -ForegroundColor DarkGray
+                    break
+                }
+            }
+            # 非零退出码：DIF 阶段真正失败的证据。
+            # 必须排除 0xE000020E（ERROR_DI_DO_DEFAULT）——它表示"交默认安装器处理"，是正常返回；
+            # 把它当失败会让人以为驱动装坏了。另外 setupapi 里 exit 的右括号常写成 '}'，正则要兼容。
+            $failCount = 0
+            foreach ($el in @($blk)) {
+                if ($el -match 'exit\(0x([0-9A-Fa-f]{8})[\)\}]') {
+                    $code = $Matches[1].ToUpperInvariant()
+                    if ($code -eq '00000000' -or $code -eq 'E000020E') { continue }
+                    Write-Host "        非零退出  $($el.Trim())" -ForegroundColor Yellow
+                    $failCount++
+                }
+            }
+            if ($failCount -eq 0) {
+                Write-Host '        阶段返回  均为成功或 ERROR_DI_DO_DEFAULT（正常）' -ForegroundColor DarkGray
+            }
+
+            # Device Status 是位标志，不翻译就会把 0x01806400（正常）误读成错误码
+            foreach ($dl in @($blk | Where-Object { $_ -match 'Device Status:\s*0x' })) {
+                Write-Host "        状态  $(Format-DeviceStatus $dl)" -ForegroundColor DarkGray
+            }
+
+            # 事务最终结果，比逐行推断可靠
+            foreach ($rl in @($blk | Where-Object { $_ -match '\[Exit status:' })) {
+                if ($rl -match '\[Exit status:\s*(\w+)\]') {
+                    $st  = $Matches[1]
+                    $col = $(if ($st -eq 'SUCCESS') { 'Green' } else { 'Yellow' })
+                    Write-Host "        结果  $st" -ForegroundColor $col
+                }
+            }
         }
 
         # ② 失败标记：默认全文扫描。
@@ -514,6 +660,10 @@ try {
                 if ($ln -match 'Needs Reinstall:\s*(\S+)')  { $reinstallHits += $Matches[1] }
                 elseif ($ln -match '^\s*!!!\s*(.+)$')       { $errorHits     += $Matches[1].Trim() }
             }
+            # 附录用：带行号的原始命中，便于对照原日志定位
+            $script:HitLines = @($hits | Select-Object -Last 12 | ForEach-Object {
+                "L$($_.LineNumber): $($_.Line.Trim())"
+            })
         }
 
         $script:ReinstallAll     = @()
@@ -832,11 +982,26 @@ try {
             Write-Host '     无法对应到具体设备；只要现在的设备状态正常，就与它无关。'
         }
 
-        # 兜底：还有没被上面解释到的提示，原文列出，不丢信息
-        if ($n -lt $script:Warns.Count) {
+        if ($script:DriversFileCount -gt 1) {
+            $n++
+            Write-Host ''
+            Write-Host "  $n. drivers 目录里有 $($script:DriversFileCount) 份 CH34* 驱动文件"
+            Write-Host '     现在不用管。正常只需要 1 份，多出来的是以前卸载没清干净的残留。'
+            Write-Host '     它不直接影响使用，但会让人误判「到底在用哪个版本」，也是升级后行为没变的常见原因。'
+        }
+
+        # 兜底：只列上面确实没解释到的，避免把已解读的又重复一遍
+        $rest = @($script:Warns | Where-Object {
+            $w = $_
+            -not (($w -match '距今约 \d+ 年') -or
+                  ($w -match 'Needs Reinstall') -or
+                  ($w -match '!!! 错误标记') -or
+                  ($w -match '份 CH34\* 驱动文件'))
+        })
+        if ($rest.Count -gt 0) {
             Write-Host ''
             Write-Host '  其余提示（详见对应章节）：' -ForegroundColor Yellow
-            foreach ($x in $script:Warns) { Write-Host "    · $x" -ForegroundColor DarkGray }
+            foreach ($x in $rest) { Write-Host "    · $x" -ForegroundColor DarkGray }
         }
     }
 
@@ -850,6 +1015,181 @@ try {
     Write-Host '    · 能打开但没数据   → 波特率不匹配 / TX-RX 接反 / 板子没上电 / 固件没在跑' -ForegroundColor DarkGray
     Write-Host '    · 烧录中途断开     → 先换 USB 线，再换主板后置口，最后才查驱动版本' -ForegroundColor DarkGray
     Write-Host '    · 时好时坏         → 换主板后置口，避开前置面板和 USB Hub' -ForegroundColor DarkGray
+
+    # ========================================================
+    # 附录：原始数据（供 AI 分析 / 深度排查）
+    # ========================================================
+    # 正文各节是「给人看的摘要」，本节是「给机器/日志看的原始证据」。
+    # 所有值均未筛选、未改写，便于外部 AI 交叉验证。
+    if (-not $NoAppendix) {
+        Write-Host ''
+        Write-Host '========================================' -ForegroundColor Cyan
+        Write-Host '  附录：原始数据（供 AI 分析 / 深度排查）' -ForegroundColor Cyan
+        Write-Host '  人可跳过本节；要让 AI 判断问题时，把本节到文末整段复制过去' -ForegroundColor DarkGray
+        Write-Host '========================================' -ForegroundColor Cyan
+
+        # ---- A. 环境 ----
+        Write-Host ''
+        Write-Host '[A] 环境' -ForegroundColor Cyan
+        Write-Host "  OS.Caption    = $(if ($os) { $os.Caption } else { '(unknown)' })"
+        Write-Host "  OS.Version    = $(if ($os) { $os.Version } else { '(unknown)' })"
+        Write-Host "  OS.Build      = $(if ($os) { $os.BuildNumber } else { '(unknown)' })"
+        Write-Host "  OS.Arch       = $(if ($os) { $os.OSArchitecture } else { '(unknown)' })"
+        Write-Host "  PowerShell    = $($PSVersionTable.PSVersion)"
+        Write-Host "  IsAdmin       = $($script:IsAdmin)"
+        Write-Host "  UICulture     = $([Globalization.CultureInfo]::CurrentUICulture.Name)"
+        Write-Host "  ConsoleCP     = $([Console]::OutputEncoding.CodePage)"
+        Write-Host "  EnumerSource  = $($snap.Source)"
+
+        # ---- B. 设备全部属性 ----
+        Write-Host ''
+        Write-Host '[B] CH34x 设备全部属性（DEVPKEY 原样，未筛选）' -ForegroundColor Cyan
+        if ($snap.All.Count -eq 0) {
+            Write-Host '  (无)'
+        } else {
+            foreach ($dev in $snap.All) {
+                $tag = $(if ($dev.Present) { 'PRESENT' } else { 'PHANTOM' })
+                Write-Host "  --- [$tag] $($dev.InstanceId)"
+                Write-Host "      Status=$($dev.Status)  Problem=$($dev.Problem)"
+                $bag = Get-DevPropBag -InstanceId $dev.InstanceId
+                if ($bag.Count -eq 0) {
+                    Write-Host '      (属性读取为空)'
+                } else {
+                    foreach ($kv in ($bag.GetEnumerator() | Sort-Object Key)) {
+                        Write-Host ("      {0} = {1}" -f $kv.Key, (Format-PropValue $kv.Value))
+                    }
+                }
+            }
+        }
+
+        # ---- C. 注册表 ----
+        Write-Host ''
+        Write-Host '[C] 设备注册表键值（Enum / Device Parameters）' -ForegroundColor Cyan
+        $regShown = 0
+        foreach ($dev in $snap.All) {
+            if ($dev.InstanceId -notmatch '^USB\\') { continue }
+            Write-Host "  --- $($dev.InstanceId)"
+            foreach ($sub in @(@{ Path = ''; Label = 'Enum' }, @{ Path = '\Device Parameters'; Label = 'Device Parameters' })) {
+                $rp = "HKLM:\SYSTEM\CurrentControlSet\Enum\$($dev.InstanceId)$($sub.Path)"
+                Write-Host "    [$($sub.Label)]"
+                if (Test-Path -LiteralPath $rp) {
+                    try {
+                        (Get-ItemProperty -LiteralPath $rp -ErrorAction Stop).PSObject.Properties |
+                            Where-Object { $_.Name -notlike 'PS*' } |
+                            Sort-Object Name |
+                            ForEach-Object { Write-Host ("      {0} = {1}" -f $_.Name, (Format-PropValue $_.Value)) }
+                    } catch { Write-Host '      (读取失败)' }
+                } else {
+                    Write-Host '      (不存在)'
+                }
+                $regShown++
+            }
+        }
+        if ($regShown -eq 0) { Write-Host '  (无 USB 实例可读)' }
+
+        # ---- D. 驱动服务与文件 ----
+        Write-Host ''
+        Write-Host '[D] 驱动服务与驱动文件' -ForegroundColor Cyan
+        foreach ($sn in @('CH341SER_A64', 'CH341SER', 'serenum')) {
+            $sk = "HKLM:\SYSTEM\CurrentControlSet\Services\$sn"
+            if (Test-Path -LiteralPath $sk) {
+                $sp = Get-ItemProperty -LiteralPath $sk
+                Write-Host "  [service] $sn"
+                Write-Host "      Start=$($sp.Start) Type=$($sp.Type) ErrorControl=$($sp.ErrorControl)"
+                Write-Host "      ImagePath=$($sp.ImagePath)"
+            } else {
+                Write-Host "  [service] $sn  (不存在)"
+            }
+        }
+
+        # 扫描 drivers 目录下所有 CH34* 文件。
+        # 价值：能发现"卸载失败留下的残留二进制"，这是"装了新版仍走旧驱动"的常见物证。
+        $drvDir   = Join-Path $sysRoot 'System32\drivers'
+        $drvFiles = @(Get-ChildItem -LiteralPath $drvDir -Filter 'CH34*' -File -ErrorAction SilentlyContinue)
+        if ($drvFiles.Count -eq 0) {
+            Write-Host "  [file] $drvDir\CH34*  (无)"
+        } else {
+            foreach ($f in $drvFiles) {
+                $fv = $f.VersionInfo
+                Write-Host ("  [file] {0}  Size={1}  FileVersion={2}  Company={3}  Modified={4}" -f `
+                    $f.Name, $f.Length, $fv.FileVersion, $fv.CompanyName, $f.LastWriteTime)
+            }
+            # 正常只应有 1 份（当前服务 ImagePath 指向的那个）。
+            # 多份往往是历史上卸载失败留下的残留，会干扰"装了新版为何还是旧行为"的判断。
+            if ($drvFiles.Count -gt 1) {
+                Write-Host "  [note] drivers 目录里有 $($drvFiles.Count) 份 CH34* 驱动文件，正常只需 1 份"
+                Write-Host '         多份通常来自历史卸载未清理干净；一般不影响使用，但会让"版本到底用哪个"变得难以判断'
+            }
+        }
+
+        # ---- D2. 多份驱动文件时，指明哪份才是生效的 ----
+        if ($drvFiles.Count -gt 1) {
+            Write-Host ''
+            Write-Host '[D2] 驱动文件清点结论' -ForegroundColor Cyan
+            $svcKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\CH341SER_A64'
+            $active = $null
+            if (Test-Path -LiteralPath $svcKey) {
+                $img = (Get-ItemProperty -LiteralPath $svcKey -Name ImagePath -ErrorAction SilentlyContinue).ImagePath
+                if ($img) { $active = Split-Path -Leaf ($img -replace '^\\SystemRoot\\', ($sysRoot + '\')) }
+            }
+            Write-Host "  共 $($drvFiles.Count) 份 CH34* 文件；服务 CH341SER_A64 实际引用：$(if ($active) { $active } else { '(未能解析 ImagePath)' })"
+            foreach ($f in $drvFiles) {
+                $mark = $(if ($active -and $f.Name -eq $active) { '   ← 生效' } else { '   （未被引用，属残留）' })
+                Write-Host ("    - {0,-16} FileVersion={1,-10} {2}{3}" -f `
+                    $f.Name, $f.VersionInfo.FileVersion, $f.LastWriteTime.ToString('yyyy-MM-dd'), $mark)
+            }
+        }
+
+        # ---- E. pnputil 原文 ----
+        Write-Host ''
+        Write-Host '[E] pnputil /enum-drivers —— CH34x 相关块原文' -ForegroundColor Cyan
+        if ($script:PnpCh34Blocks.Count -eq 0) {
+            Write-Host '  (无)'
+        } else {
+            $bi = 0
+            foreach ($blk in $script:PnpCh34Blocks) {
+                $bi++
+                Write-Host "  --- 块 #$bi"
+                foreach ($line in $blk) {
+                    if ($line.Trim()) { Write-Host "      $($line.Trim())" }
+                }
+            }
+        }
+
+        # ---- F. setupapi 原文 ----
+        Write-Host ''
+        Write-Host '[F] setupapi.dev.log —— CH34x 事务原文' -ForegroundColor Cyan
+        Write-Host "  File = $setupLog"
+        if ($script:SetupApiCh34Blocks.Count -eq 0) {
+            Write-Host '  (无 CH34x 相关事务)'
+        } else {
+            $bi    = 0
+            $total = $script:SetupApiCh34Blocks.Count
+            foreach ($blk in $script:SetupApiCh34Blocks) {
+                $bi++
+                # 只对最新一次事务输出完整原文（约 100 行，够还原全过程）；
+                # 更早的仅保留关键行，否则附录会长到无法粘贴。
+                $isLatest = ($bi -eq $total)
+                Write-Host "  --- 事务 #$bi（$(if ($isLatest) { '最新，完整输出' } else { '仅关键行' })）"
+                foreach ($line in $blk) {
+                    if ($isLatest) {
+                        Write-Host "      $line"
+                    } elseif ($line -match '^>>>|Section start|exit\(0x|Device Status:|Needs Reinstall|!!!|Error|Driver INF|Configuration|Add Service') {
+                        Write-Host "      $line"
+                    }
+                }
+            }
+        }
+
+        # ---- G. 命中行号 ----
+        Write-Host ''
+        Write-Host '[G] Needs Reinstall / !!! 命中原文（带行号）' -ForegroundColor Cyan
+        if ($script:HitLines.Count -eq 0) {
+            Write-Host '  (无)'
+        } else {
+            foreach ($l in $script:HitLines) { Write-Host "      $l" }
+        }
+    }
 
     Write-Host ''
     Write-Host '  官方驱动: https://www.wch.cn/downloads/CH341SER_EXE.html'
