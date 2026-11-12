@@ -1,47 +1,119 @@
 # CH340 驱动诊断工具
 
-纯只读检测，不修改任何系统配置，用于排查 CH340/CH341 驱动安装失败问题。
+面向「CH340 驱动装了、设备管理器也有，但仍连不上 / 烧录失败 / 偶发掉线」这类问题的**分诊工具**。
 
-## 文件说明
+三个设计约束：
+
+1. **只读** —— 不装驱动、不卸设备、不写注册表、不改 BCD。全程零副作用，可以放心在别人机器上跑。
+2. **不说谎** —— 拿不到的数据标注「未知 / 需要管理员」，绝不猜一个结论出来。
+3. **可分发** —— 一个 PS1 + 一个 BAT，无第三方依赖，双击即用。
+
+---
+
+## 文件
 
 | 文件 | 用途 |
 |---|---|
-| `CH340诊断.bat` | 双击启动，自动 UAC 提权，无需手动改执行策略 |
-| `CH340_Diagnostic.ps1` | 核心诊断脚本，也可单独用 PowerShell 调用 |
-| `logs\` | 运行后自动生成，存放带时间戳的诊断日志 |
+| `CH340诊断.bat` | 双击启动，自动 UAC 提权，跑完自动留日志 |
+| `CH340_Diagnostic.ps1` | 核心诊断逻辑，也可单独用 PowerShell 调用 |
+| `logs\` | 运行产物，`CH340_Report_yyyyMMdd_HHmmss.txt`，已在 `.gitignore` 中排除 |
 
-## 使用方法
+两个文件必须放在同一目录（BAT 用相对路径调 PS1）。整个目录可直接打包 zip 分发。
 
-### 方式一：双击运行（推荐，便于分发）
+---
 
-双击 `CH340诊断.bat`，在 UAC 弹窗点“是”即可。
+## 使用
 
-### 方式二：命令行运行
+双击 `CH340诊断.bat`，UAC 点「是」。
+
+命令行 / 自动化：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\CH340_Diagnostic.ps1
-```
 
-自动化场景（结束不暂停）：
-
-```powershell
+# 结束后不等待回车（供脚本或 BAT 调用）
 powershell -NoProfile -ExecutionPolicy Bypass -File .\CH340_Diagnostic.ps1 -NoPause
+
+# 自定义日志目录
+powershell -NoProfile -ExecutionPolicy Bypass -File .\CH340_Diagnostic.ps1 -LogDir D:\diag
 ```
 
-## 检测项（共 8 项）
+**退出码**：`0` 无问题 · `1` 有风险提示 · `2` 有阻断性问题 · `3` 脚本自身异常中断
 
-1. 系统版本 / 架构 / PowerShell 版本 / 管理员权限
-2. CH340 设备状态与错误码（代码 10/28/39/43/45/52 等）
-3. 已安装驱动包（`pnputil` 枚举，`Get-WindowsDriver` 兜底）
-4. 驱动强制签名 / 测试签名模式（兼容中英文系统）
-5. Secure Boot 状态
-6. Windows Defender 实时保护状态
-7. USB 控制器（USB 2.0 / 3.0 数量）
-8. 当前 COM 端口清单
+---
 
-## 分发注意
+## 检测项（9 节）
 
-- 两个文件必须放在**同一目录**，BAT 通过相对路径调用 PS1
-- 整个目录可直接打包为 zip 分发，无需安装任何依赖
-- 日志自动写入同目录 `logs\`，回收该文件即可远程协助排查
-- 仅支持 Windows 10 / 11（UEFI、Secure Boot 检测依赖系统自带 cmdlet）
+| # | 检测项 | 数据来源 | 能回答什么 |
+|---|---|---|---|
+| 1 | 运行环境 | `Win32_OperatingSystem` | 系统版本、Build、是否管理员（决定后两项能否读到） |
+| 2 | 在用设备 | `Get-PnpDevice`（`VID_1A86`） | 插着的 CH34x 有几块、状态、`CM_PROB_*` 问题码 |
+| 3 | 幽灵设备 | `Present=False` 的记录 | 「设备管理器里明明有 3 个 CH340」与实际连接数为何不符 |
+| 4 | 驱动时效 | `DEVPKEY_Device_DriverDate` | 实际生效的驱动有多老（不是驱动包，是设备正在用的那个） |
+| 5 | 已安装驱动包 | `pnputil /enum-drivers` | 系统里有几份 ch341ser、版本、签名者、是否多版本并存 |
+| 6 | 安装历史 | `%SystemRoot%\INF\setupapi.dev.log` | `Needs Reinstall`、`!!!` 错误——驱动安装失败的唯一权威证据 |
+| 7 | 挂载拓扑 | `DEVPKEY_Device_Parent` 逐级上溯 | 主板直出还是经 Hub 级联（Hub 供电是掉线高发原因） |
+| 8 | 系统安全策略 | 注册表 / `SecurityCenter2` | 测试签名、Secure Boot、杀软实时保护 |
+| 9 | COM 端口清单 | 注册表 `Device Parameters\PortName` + `SerialPort.GetPortNames()` | 哪个设备对应哪个 COM，以及映射与实际枚举是否一致 |
+
+### 为什么用这些数据源
+
+- **`Get-PnpDevice` 而不是 `Win32_PnPEntity`**：后者不返回幽灵设备，看不到「曾经装坏过」的痕迹，也没有 `CM_PROB_*` 名称（只有裸数字）。
+- **`DEVPKEY_Device_DriverDate` 而不是 `pnputil` 的版本号**：`pnputil` 报的是**驱动包**版本，设备实际加载的可能是另一份。两者不一致时，以设备属性为准。
+- **注册表 `PortName` 而不是正则抓 `FriendlyName`**：COM 号大于 9、或名称被本地化时，正则会抓错。
+- **`setupapi.dev.log`**：所有「装不上 / 装完是未知设备」的根因都在这份日志里。只看设备状态永远推不出原因。
+
+---
+
+## 做不到的事（明确边界）
+
+| 需求 | 为什么不支持 |
+|---|---|
+| 检测端口是否被别的程序占用 | 可靠做法需要枚举系统句柄（`handle.exe` 或 `NtQuerySystemInformation`），前者是外部工具，后者要写代码；「尝试打开串口」本身属于写操作，违背只读原则。报告里只给排查方向。 |
+| 自动修复（清幽灵设备、换驱动） | 本版定位是「检测原因」，不含修复动作。修复清单在报告结论里给。 |
+| 非 Windows / Win7 及更早 | `Get-PnpDevice`、`Confirm-SecureBootUEFI` 依赖 Win8+；`#Requires -Version 5.1` 会直接拒绝更老的 PowerShell。 |
+| 判断「驱动是否官方签名版」 | `inf` 本身不签名，签名在 `.cat` 上；本工具只转述 `pnputil` 报告的签名者名称，不做二次验签。 |
+
+---
+
+## 日志与隐私
+
+日志由 `Start-Transcript` 生成，包含**机器名、用户名、设备实例 ID、物理端口位置**。
+
+对外分享前请自行脱敏：搜 `Username`、`Machine`、`实例ID` 三段删掉即可。
+
+`logs/` 已在 `.gitignore` 中排除，不要提交进仓库。
+
+---
+
+## 实测记录（2026-11-12，Windows 11 26100 / PowerShell 7.6）
+
+在本机验证通过的判据：
+
+- 3 条 `VID_1A86` 记录 → 正确区分 1 在用（COM11）+ 2 幽灵（COM7 / COM14）
+- 驱动日期 `2014-08-08` → 正确报「距今约 12 年」
+- `setupapi.dev.log` 抓到 `Needs Reinstall` 4 条、`!!!` 2 处（含 `Error uninstalling OEM INF 'ch341ser.inf'`）
+- 父链正确解析为 `CH340 → 通用 USB 集线器 → 根集线器(USB 3.0) → AMD 控制器`，判定「经 1 层 USB 2.0 Hub 级联」
+- 幽灵设备的残留 `PortName` 不再被误报为「端口未枚举」
+
+**待补验证**：BAT 调用的 `powershell` 是 Windows PowerShell 5.1，本机自动化环境只能起 7.6，5.1 未实跑。语法按 5.1 编写（未使用 `??`、`?.`、三元运算符等 7.x 语法），首次分发前请双击 `CH340诊断.bat` 实跑一次确认。
+
+已知无害现象：在部分终端（如 IDE 内置终端）运行时，`Get-PnpDeviceProperty` 可能短暂刷出进度条残影。日志文件不受影响。
+
+---
+
+## 与旧版（2026-11-12 之前）的关键差异
+
+| 旧版行为 | 问题 | 现版本 |
+|---|---|---|
+| `bcdedit` 无 `testsigning` 字段时调 `$null.ToString()` | 必然抛异常，被 catch 误报成「需管理员权限」，随后又断言「强制签名已启用」 | 无字段直接判为未开启，不再调用 `.ToString()`；非管理员明确标注「已跳过」 |
+| `-match 'USB 3.0\|USB3\|xHCI'` 统计 USB3 控制器 | 中文系统名为「USB 3.10 可扩展主机控制器」，三条全部漏匹配，报「USB3: 0」并给出错误的插口建议 | 删除该统计，改为解析父设备链得出真实拓扑 |
+| `-match 'USB Serial\|USB 转串口'` 认设备 | 把 FTDI、ESP32 原生串口一并算成 CH340 | 只以 `VID_1A86` 为判据 |
+| 用 `Win32_PnPEntity` | 看不到幽灵设备，`ConfigManagerErrorCode` 只有数字 | 改用 `Get-PnpDevice`，拿到 `Present` 与 `CM_PROB_*` |
+| 只看设备状态，不读安装日志 | 「装过新版又被回滚」这类情况完全查不出 | 新增第 6 节，全文扫描 `setupapi.dev.log` |
+| 不判断驱动新旧 | 2014 年的驱动仍报「未检测到明显异常」 | 新增第 4 节，按驱动日期给出年龄与风险 |
+| BAT 调 PS1 未传 `-NoPause` | 用户要按两次回车 | BAT 固定传 `-NoPause` |
+| UAC 点「否」直接闪退 | 无任何提示 | 打印提示并给出免提权的运行方式 |
+| `net session` 判管理员 | Server 服务被禁用时误判 | 优先 `fltmc`，`net session` 兜底 |
+| 无退出码 | 无法用于自动化 | 0 / 1 / 2 / 3 四级 |
+| `Start-Transcript` 无 `finally` | 中途异常会留下被锁定的日志文件 | `try/finally` 保证关闭 |

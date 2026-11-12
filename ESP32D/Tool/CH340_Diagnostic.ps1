@@ -1,249 +1,758 @@
 ﻿<#
 .SYNOPSIS
-    CH340 驱动安装失败诊断脚本（纯只读，不修改任何系统配置）
+    CH340 / CH34x USB 转串口驱动诊断（纯只读检测，不修改系统任何配置）
+
 .DESCRIPTION
-    检测项：系统信息 / CH340 设备状态与错误码 / 已安装驱动包 /
-            驱动签名策略 / Secure Boot / Defender / USB 控制器 / COM 口
-    全程只读，并通过 Start-Transcript 自动保存日志到脚本目录 logs\
+    面向「驱动装了但设备仍异常」这类问题的分诊工具。设计原则：
+
+      1. 只读   —— 不安装、不卸载、不写注册表、不改 BCD，全程零副作用
+      2. 不说谎 —— 拿不到的数据标注「未知 / 需要管理员」，绝不猜测后下结论
+      3. 可分发 —— 单 PS1 + 单 BAT，无第三方依赖，日志本地留存
+
+    检测项（共 9 节）：
+      1 运行环境        2 在用设备        3 幽灵设备
+      4 驱动时效        5 已安装驱动包    6 驱动安装历史
+      7 挂载拓扑        8 系统安全策略    9 COM 端口清单
+
 .PARAMETER NoPause
-    自动化模式：结束后不等待回车（BAT 调用时可传）
+    结束后不等待回车。由 BAT 调用时传入，避免双重暂停。
+
+.PARAMETER LogDir
+    自定义日志目录，默认为脚本目录下的 logs\
+
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File .\CH340_Diagnostic.ps1
+
+.NOTES
+    退出码：0 = 未发现问题；1 = 存在风险提示；2 = 存在阻断性问题；3 = 脚本自身异常中断
 #>
+#Requires -Version 5.1
 [CmdletBinding()]
 param(
-    [switch]$NoPause
+    [switch]$NoPause,
+    [string]$LogDir
 )
 
 $ErrorActionPreference = 'Continue'
+# 抑制 Get-PnpDeviceProperty 的进度条，否则会污染控制台与转录日志
+$ProgressPreference    = 'SilentlyContinue'
+
+# ============================================================
+# 路径与结果收集器
+# ============================================================
 $scriptDir = $PSScriptRoot
 if (-not $scriptDir) { $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path }
+if (-not $LogDir)    { $LogDir    = Join-Path $scriptDir 'logs' }
 
-# ---------- 日志：脚本目录\logs\CH340_Report_yyyyMMdd_HHmmss.txt ----------
-$logDir = Join-Path $scriptDir 'logs'
-if (-not (Test-Path -LiteralPath $logDir)) {
-    New-Item -ItemType Directory -Path $logDir -Force | Out-Null
-}
-$stamp   = Get-Date -Format 'yyyyMMdd_HHmmss'
-$logFile = Join-Path $logDir "CH340_Report_$stamp.txt"
-Start-Transcript -Path $logFile -Force | Out-Null
+$script:Errors = New-Object System.Collections.ArrayList
+$script:Warns  = New-Object System.Collections.ArrayList
+$script:Infos  = New-Object System.Collections.ArrayList
 
-# ---------- 工具函数 ----------
+$script:IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+# ============================================================
+# 输出函数
+# ============================================================
 function Write-Section($index, $total, $title) {
-    Write-Host ""
+    Write-Host ''
     Write-Host "【$index/$total】$title" -ForegroundColor Yellow
 }
 function Write-Ok($msg)   { Write-Host "  [OK] $msg" -ForegroundColor Green }
 function Write-Warn($msg) { Write-Host "  [!]  $msg" -ForegroundColor Yellow }
 function Write-Bad($msg)  { Write-Host "  [X]  $msg" -ForegroundColor Red }
-
-$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
-    [Security.Principal.WindowsBuiltInRole]::Administrator)
-
-Write-Host "========================================" -ForegroundColor Cyan
-Write-Host "  CH340 驱动问题诊断报告（只读检测）" -ForegroundColor Cyan
-Write-Host "  时间: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" -ForegroundColor Cyan
-Write-Host "========================================" -ForegroundColor Cyan
-
-$total = 8
-$issues = @()
-
-# ============================================================
-# 1. 系统基本信息
-# ============================================================
-Write-Section 1 $total '系统基本信息'
-$os = Get-CimInstance Win32_OperatingSystem
-Write-Host "  系统版本: $($os.Caption)"
-Write-Host "  版本号:   $($os.Version) (Build $($os.BuildNumber))"
-Write-Host "  架构:     $($os.OSArchitecture)"
-Write-Host "  PowerShell: $($PSVersionTable.PSVersion)"
-if ($isAdmin) { Write-Ok '管理员权限运行，检测项完整' }
-else {
-    Write-Warn '非管理员运行，驱动包/签名/Secure Boot 检测可能受限'
-    $issues += '未以管理员身份运行，部分检测结果不完整（建议用 BAT 自动提权后重跑）'
+function Write-Info($msg) { Write-Host "  [i]  $msg" }
+function Write-Field($label, $value) {
+    if ($null -eq $value -or "$value" -eq '') { $value = '(未知)' }
+    Write-Host ("  {0}：{1}" -f $label, $value)
 }
 
+# 记录 + 输出，避免「只打印不计数」导致总结漏项
+function Add-Error($msg) { [void]$script:Errors.Add($msg); Write-Bad  $msg }
+function Add-Warn($msg)  { [void]$script:Warns.Add($msg);  Write-Warn $msg }
+function Add-Info($msg)  { [void]$script:Infos.Add($msg);  Write-Info $msg }
+
 # ============================================================
-# 2. CH340 设备状态
+# 基础查询封装
 # ============================================================
-Write-Section 2 $total 'CH340 设备状态检测'
 
-# CH340/CH341 常见 VID_1A86，PID 7523/5523/7522/4523 等
-$ch340Devices = Get-CimInstance Win32_PnPEntity | Where-Object {
-    $_.Name -match 'CH340|CH341|USB-SERIAL|USB Serial|USB 转串口' -or
-    $_.DeviceID -match 'VID_1A86'
-}
+# 设备属性缓存：按实例 ID 缓存「整包属性」
+# 关键优化：一次 Get-PnpDeviceProperty（不带 -KeyName）取回全部属性，
+# 而不是每个字段调一次。后者在真机上会反复刷进度条并拖慢一倍以上。
+$script:PropCache = @{}
 
-$errCodeMap = @{
-    10 = '代码10 - 设备无法启动（驱动不匹配/硬件故障）'
-    19 = '代码19 - 注册表配置信息损坏'
-    28 = '代码28 - 未安装驱动程序'
-    31 = '代码31 - 驱动程序加载失败'
-    39 = '代码39 - 驱动程序损坏或缺失'
-    43 = '代码43 - 设备报告问题已停止（多为硬件/供电）'
-    45 = '代码45 - 设备当前未连接（重新插拔）'
-    52 = '代码52 - 驱动数字签名验证失败（最常见）'
-}
+function Get-DevPropBag {
+    param([string]$InstanceId)
+    if (-not $InstanceId) { return @{} }
+    if ($script:PropCache.ContainsKey($InstanceId)) { return $script:PropCache[$InstanceId] }
 
-if (-not $ch340Devices) {
-    Write-Warn '未检测到 CH340 系列设备'
-    Write-Host  '       可能原因: 数据线无数据引脚 / USB 口接触不良 / 芯片未供电或损坏'
-    $issues += '未检测到 CH340 硬件：检查数据线（须带数据引脚）、换 USB2.0 口、确认板子供电'
-} else {
-    foreach ($dev in @($ch340Devices)) {
-        Write-Host "  设备名称: $($dev.Name)"
-        Write-Host "  设备ID:   $($dev.DeviceID)"
-        Write-Host "  状态:     $($dev.Status)"
-        $code = [int]$dev.ConfigManagerErrorCode
-        if ($code -ne 0) {
-            $desc = if ($errCodeMap.ContainsKey($code)) { $errCodeMap[$code] } else { "代码$code - 未知错误" }
-            Write-Bad $desc
-            $issues += "设备 $($dev.Name)：$desc"
-        } else {
-            Write-Ok '设备工作正常'
-            if ($dev.Name -match 'COM(\d+)') { Write-Host "  端口号: COM$($Matches[1])" }
+    $ProgressPreference = 'SilentlyContinue'
+    $bag = @{}
+    try {
+        foreach ($p in @(Get-PnpDeviceProperty -InstanceId $InstanceId -ErrorAction Stop)) {
+            if ($p.KeyName) { $bag[$p.KeyName] = $p.Data }
         }
-        Write-Host ''
+    } catch { }
+    $script:PropCache[$InstanceId] = $bag
+    return $bag
+}
+
+# 取单个属性；失败返回 $null（由调用方决定如何呈现「未知」）
+function Get-DevProp {
+    param([string]$InstanceId, [string]$Key)
+    $bag = Get-DevPropBag -InstanceId $InstanceId
+    if ($bag.ContainsKey($Key)) { return $bag[$Key] }
+    return $null
+}
+
+# 设备显示名。注意：FriendlyName 对 Hub / 控制器常常为空，
+# 必须回退到 DeviceDesc，否则拓扑判定会拿到实例 ID 而不是「通用 USB 集线器」。
+function Get-DeviceLabel {
+    param([string]$InstanceId)
+    $n = Get-DevProp -InstanceId $InstanceId -Key 'DEVPKEY_Device_FriendlyName'
+    if (-not $n) { $n = Get-DevProp -InstanceId $InstanceId -Key 'DEVPKEY_Device_DeviceDesc' }
+    if (-not $n) { $n = $InstanceId }
+    return $n
+}
+
+# CH34x 设备快照。关键：必须用 Get-PnpDevice 而非 Win32_PnPEntity，
+# 因为后者不返回幽灵设备（Present=False 的历史残留），会漏掉「曾经装坏过」的痕迹。
+function Get-Ch34Snapshot {
+    $result = [pscustomobject]@{
+        Source  = 'Get-PnpDevice'
+        All     = @()
+        Present = @()
+        Phantom = @()
     }
+
+    $raw = @()
+    if (Get-Command Get-PnpDevice -ErrorAction SilentlyContinue) {
+        $raw = @(Get-PnpDevice -ErrorAction SilentlyContinue |
+                 Where-Object { $_.InstanceId -match 'VID_1A86' })
+    } else {
+        # 降级路径：Win32_PnPEntity 无 Present / Problem 属性，能力受限
+        $result.Source = 'Win32_PnPEntity（降级）'
+        $raw = @(Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue |
+                 Where-Object { $_.DeviceID -match 'VID_1A86' } |
+                 ForEach-Object {
+                     [pscustomobject]@{
+                         Status       = $(if ([int]$_.ConfigManagerErrorCode -eq 0) { 'OK' } else { 'Error' })
+                         Class        = $_.PNPClass
+                         FriendlyName = $_.Name
+                         InstanceId   = $_.DeviceID
+                         Present      = ([int]$_.ConfigManagerErrorCode -ne 45)
+                         Problem      = "ConfigManagerErrorCode=$($_.ConfigManagerErrorCode)"
+                     }
+                 })
+    }
+
+    $result.All = @($raw)
+    foreach ($d in $result.All) {
+        # 防御：不同 PnpDevice 模块版本可能没有 Present 属性
+        $isPresent = $true
+        if ($d.PSObject.Properties['Present'])    { $isPresent = [bool]$d.Present }
+        elseif ($d.PSObject.Properties['Status']) { $isPresent = ($d.Status -ne 'Unknown') }
+
+        if ($isPresent) { $result.Present += $d } else { $result.Phantom += $d }
+    }
+    return $result
+}
+
+# 从注册表取「设备 -> COM 口」的权威映射。
+# 比用正则从 FriendlyName 抓 COMxx 可靠：COM 号 >9 或名称被本地化时都不会猜错。
+function Get-PortNameFromRegistry {
+    param([string]$InstanceId)
+    if (-not $InstanceId -or $InstanceId -notmatch '^USB\\') { return $null }
+    $regPath = 'HKLM:\SYSTEM\CurrentControlSet\Enum\' + $InstanceId + '\Device Parameters'
+    try {
+        return (Get-ItemProperty -LiteralPath $regPath -Name 'PortName' -ErrorAction Stop).PortName
+    } catch { return $null }
+}
+
+# 沿父设备链向上追溯，用于判断「主板直出」还是「经 Hub 级联」
+function Get-ParentChain {
+    param([string]$InstanceId, [int]$MaxDepth = 3)
+    $chain = @()
+    $cur = $InstanceId
+    for ($i = 0; $i -lt $MaxDepth; $i++) {
+        $parent = Get-DevProp -InstanceId $cur -Key 'DEVPKEY_Device_Parent'
+        if ($parent -is [array]) { $parent = $parent[0] }
+        if (-not $parent) { break }
+
+        $pName = Get-DeviceLabel -InstanceId $parent
+        $chain += [pscustomobject]@{ InstanceId = $parent; Name = $pName }
+        $cur = $parent
+    }
+    return $chain
+}
+
+# 时间字符串 -> DateTime；无法解析返回 $null，绝不抛异常
+function Convert-ToDate {
+    param($Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [datetime]) { return $Value }
+    $d = [datetime]::MinValue
+    if ([datetime]::TryParse([string]$Value,
+            [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::None, [ref]$d)) { return $d }
+    return $null
 }
 
 # ============================================================
-# 3. 已安装驱动包（pnputil，普通权限可用；Get-WindowsDriver 兜底）
+# 日志（写入失败不致命）
 # ============================================================
-Write-Section 3 $total '已安装驱动程序检测'
-$foundDriver = $false
+$TranscriptionOn = $false
+$logFile = $null
 try {
-    $blocks = (& pnputil /enum-drivers) -join "`r`n" -split "(?m)^\s*$"
-    foreach ($blk in $blocks) {
-        if ($blk -match 'ch34|wch|usbser|QinHeng|沁恒') {
-            $foundDriver = $true
-            foreach ($line in ($blk -split "`r?`n")) {
-                if ($line -match '发布名称|原始名称|提供程序|驱动程序版本|类名称|Published Name|Original Name|Provider Name|Driver Version|Class Name') {
-                    Write-Host "  $($line.Trim())"
+    if (-not (Test-Path -LiteralPath $LogDir)) {
+        New-Item -ItemType Directory -Path $LogDir -Force -ErrorAction Stop | Out-Null
+    }
+    $stamp   = Get-Date -Format 'yyyyMMdd_HHmmss'
+    $logFile = Join-Path $LogDir "CH340_Report_$stamp.txt"
+    Start-Transcript -Path $logFile -Force -ErrorAction Stop | Out-Null
+    $TranscriptionOn = $true
+} catch {
+    $logFile = $null
+}
+
+$SectionTotal = 9
+# 悲观初值：若脚本中途异常退出，返回 3，而不是让调用方误以为"检测通过"
+$exitCode = 3
+
+try {
+    # ========================================================
+    # 报告头
+    # ========================================================
+    Write-Host '========================================' -ForegroundColor Cyan
+    Write-Host '  CH340 驱动诊断报告（只读检测）'          -ForegroundColor Cyan
+    Write-Host "  时间: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" -ForegroundColor Cyan
+    Write-Host '========================================' -ForegroundColor Cyan
+    if (-not $TranscriptionOn) {
+        Write-Warn "日志写入失败，本次仅屏幕输出（$LogDir 不可写？）"
+    }
+
+    # ========================================================
+    # 1. 运行环境
+    # ========================================================
+    Write-Section 1 $SectionTotal '运行环境'
+    $os = $null
+    try { $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop } catch { }
+    if ($os) {
+        Write-Field '系统版本' $os.Caption
+        Write-Field '版本号'   "$($os.Version) (Build $($os.BuildNumber))"
+        Write-Field '架构'     $os.OSArchitecture
+    } else {
+        Write-Field '系统版本' '(读取失败)'
+    }
+    Write-Field 'PowerShell' $PSVersionTable.PSVersion
+    if ($script:IsAdmin) {
+        Write-Ok '管理员权限：检测项完整'
+    } else {
+        Add-Info '非管理员运行：驱动包签名、测试签名模式两项将标记为「未知」（不代表异常）'
+    }
+
+    # ========================================================
+    # 2. 在用设备
+    # ========================================================
+    Write-Section 2 $SectionTotal '在用设备（当前已连接）'
+    $snap = Get-Ch34Snapshot
+    Write-Host "  枚举来源: $($snap.Source)   命中总数: $($snap.All.Count)  （在用 $($snap.Present.Count) / 幽灵 $($snap.Phantom.Count)）"
+
+    # 只对常见问题码给出中文解释；未收录的保留 CM_PROB 原名，不做臆测
+    $probMap = @{
+        'CM_PROB_NONE'                       = '正常'
+        'CM_PROB_PHANTOM'                    = '幽灵设备：当前未连接，仅为历史残留记录'
+        'CM_PROB_DISABLED'                   = '设备已被禁用'
+        'CM_PROB_NEED_RESTART'               = '需要重启才能生效'
+        'CM_PROB_REINSTALL'                  = '需要重装驱动'
+        'CM_PROB_REGISTRY'                   = '注册表配置信息损坏'
+        'CM_PROB_FAILED_START'               = '设备无法启动（驱动不匹配 / 供电不足 / 硬件故障）'
+        'CM_PROB_FAILED_INSTALL'             = '驱动安装未完成'
+        'CM_PROB_FAILED_ADD'                 = '驱动加载失败'
+        'CM_PROB_FAILED_POST_START'          = '设备启动后报告失败（多见于硬件 / 线材 / 供电）'
+        'CM_PROB_DRIVER_FAILED_LOAD'         = '驱动加载失败（签名或文件损坏）'
+        'CM_PROB_DRIVER_FAILED_PRIOR_UNLOAD' = '驱动加载失败：旧驱动未能卸载'
+        'CM_PROB_FAILED_DRIVER_ENTRY'        = '驱动入口加载失败（常见于数字签名验证不通过，即设备管理器「代码 52」）'
+        'CM_PROB_DEVICE_NOT_THERE'           = '设备已不存在'
+    }
+
+    if ($snap.Present.Count -eq 0) {
+        if ($snap.All.Count -eq 0) {
+            Add-Warn '未检测到任何 CH340/CH34x 设备，也无历史记录'
+            Write-Info '可能原因：数据线无数据引脚（仅充电线）/ USB 口接触不良 / 芯片未供电或损坏'
+            Write-Info '排查顺序：换一根确认能传数据的线 → 换主板后置 USB 口 → 换一块已知正常的板子'
+        } else {
+            Add-Warn "全部 $($snap.All.Count) 条 CH340 记录均为幽灵设备，当前没有任何一个真实连接"
+            Write-Info '若板子已插上却查不到：优先检查数据线与供电，而非驱动'
+        }
+    } else {
+        foreach ($dev in $snap.Present) {
+            $name = $(if ($dev.FriendlyName) { $dev.FriendlyName } else { $dev.InstanceId })
+            $devPid = $null
+            if ($dev.InstanceId -match 'PID_([0-9A-Fa-f]{4})') { $devPid = $Matches[1].ToUpper() }
+            $model = switch ($devPid) {
+                '7523'  { 'CH340' }
+                '5523'  { 'CH341' }
+                '7522'  { 'CH342' }
+                '55D3'  { 'CH343' }
+                '55D4'  { 'CH9102' }
+                default { "PID_$devPid" }
+            }
+
+            Write-Host ''
+            Write-Host "  ── $name" -ForegroundColor Cyan
+            Write-Field '型号'      $model
+            Write-Field '实例ID'    $dev.InstanceId
+            Write-Field '状态'      $dev.Status
+
+            $prob = $dev.Problem
+            if ($prob -and $prob -ne 'CM_PROB_NONE') {
+                $desc = $(if ($probMap.ContainsKey($prob)) { $probMap[$prob] } else { "（未收录解释，原始值：$prob）" })
+                Add-Error "$name → $prob : $desc"
+            } else {
+                Write-Ok '设备状态正常，无问题码'
+            }
+
+            $ver  = Get-DevProp $dev.InstanceId 'DEVPKEY_Device_DriverVersion'
+            $date = Get-DevProp $dev.InstanceId 'DEVPKEY_Device_DriverDate'
+            $prov = Get-DevProp $dev.InstanceId 'DEVPKEY_Device_DriverProvider'
+            $loc  = Get-DevProp $dev.InstanceId 'DEVPKEY_Device_LocationInfo'
+            $com  = Get-PortNameFromRegistry $dev.InstanceId
+
+            Write-Field '驱动版本'   $ver
+            Write-Field '驱动日期'   $date
+            Write-Field '驱动提供者' $prov
+            Write-Field '物理位置'   $loc
+            Write-Field 'COM 口'     $com
+
+            if ($dev.Status -ne 'OK' -and (-not $prob -or $prob -eq 'CM_PROB_NONE')) {
+                Add-Warn "$name → 状态为 $($dev.Status)，但未报告问题码，建议重启后再测"
+            }
+        }
+    }
+
+    # ========================================================
+    # 3. 幽灵设备
+    # ========================================================
+    Write-Section 3 $SectionTotal '幽灵设备（历史残留，当前未连接）'
+    if ($snap.Phantom.Count -eq 0) {
+        Write-Ok '无历史残留记录'
+    } else {
+        Write-Host "  检测到 $($snap.Phantom.Count) 条 CH340 历史记录（Present=False）"
+        $shown = 0
+        foreach ($dev in $snap.Phantom) {
+            if ($shown -ge 10) {
+                Write-Host "    · ……其余 $(($snap.Phantom.Count - $shown)) 条已省略"
+                break
+            }
+            $nm = $(if ($dev.FriendlyName) { $dev.FriendlyName } else { $dev.InstanceId })
+            Write-Host "    · $nm"
+            $shown++
+        }
+        Add-Info '幽灵设备本身无害，但会让「设备管理器里明明有 X 个 CH340」与实际连接数不符，干扰判断'
+        Write-Info '清理方法（需人工操作）：设备管理器 → 查看 → 显示隐藏的设备 → 卸载灰色条目'
+    }
+
+    # ========================================================
+    # 4. 驱动时效
+    # ========================================================
+    Write-Section 4 $SectionTotal '驱动时效'
+    Write-Info '阈值为经验值（CH341SER 版本线：3.4=2014 / 3.5=2020 / 3.8=2022 / 3.9=2023 / 4.0=2026），最终以官网最新版为准'
+
+    $checkedAny = $false
+    foreach ($dev in $snap.Present) {
+        $rawDate = Get-DevProp $dev.InstanceId 'DEVPKEY_Device_DriverDate'
+        $ver     = Get-DevProp $dev.InstanceId 'DEVPKEY_Device_DriverVersion'
+        $dt      = Convert-ToDate $rawDate
+        $nm      = $(if ($dev.FriendlyName) { $dev.FriendlyName } else { $dev.InstanceId })
+
+        if (-not $dt) {
+            Write-Warn "$nm → 驱动日期未知，无法判断时效"
+            continue
+        }
+        $checkedAny = $true
+
+        $ageYears = [int][math]::Floor(((Get-Date) - $dt).TotalDays / 365)
+
+        if ($ageYears -ge 8) {
+            Add-Warn "$nm → 驱动为 $($dt.ToString('yyyy-MM-dd')) 版本（$ver），距今约 $ageYears 年"
+            Write-Info '老驱动与新芯片组 / Win11 24H2 及以上存在兼容风险，是「偶发掉线、烧录中断」的常见成因'
+        } elseif ($ageYears -ge 4) {
+            Add-Info "$nm → 驱动为 $($dt.ToString('yyyy-MM-dd')) 版本（$ver），距今约 $ageYears 年，偏旧但通常可用"
+        } else {
+            Write-Ok "$nm → 驱动为 $($dt.ToString('yyyy-MM-dd')) 版本（$ver），距今约 $ageYears 年"
+        }
+    }
+    if (-not $checkedAny -and $snap.Present.Count -gt 0) {
+        Write-Warn '未能读取任一在用设备的驱动日期'
+    }
+
+    # ========================================================
+    # 5. 已安装驱动包
+    # ========================================================
+    Write-Section 5 $SectionTotal '已安装驱动包（pnputil，普通权限可读）'
+    $pkgCount = 0
+    try {
+        $rawPnp = & pnputil /enum-drivers 2>&1
+        if ($LASTEXITCODE -ne 0) { throw "pnputil 返回 $LASTEXITCODE" }
+
+        # 按空行切块；不依赖具体字段顺序
+        $blocks = @(); $cur = @()
+        foreach ($line in $rawPnp) {
+            if ($line -match '^\s*$') { if ($cur.Count) { $blocks += ,$cur; $cur = @() } }
+            else { $cur += $line }
+        }
+        if ($cur.Count) { $blocks += ,$cur }
+
+        # 字段名兼容中英双语；用「类名」可同时覆盖「类名」与「类名称」
+        $fieldRegex = '发布名称|原始名称|提供程序|类名|类 GUID|驱动程序版本|签名者|' +
+                      'Published Name|Original Name|Provider|Class Name|Class GUID|Driver Version|Signer'
+
+        foreach ($blk in $blocks) {
+            $joined = ($blk -join [Environment]::NewLine)
+            if ($joined -notmatch 'ch34|CH34|wch|WCH|沁恒') { continue }
+            $pkgCount++
+            Write-Host ''
+            Write-Host "  ── 驱动包 #$pkgCount" -ForegroundColor Cyan
+            foreach ($line in $blk) {
+                if ($line -match $fieldRegex) { Write-Host "     $($line.Trim())" }
+            }
+        }
+
+        if ($pkgCount -eq 0) {
+            Add-Error '未检测到任何 CH34x 驱动包（oem*.inf 列表中没有 ch341ser.inf）'
+            Write-Info '官方下载：https://www.wch.cn/downloads/CH341SER_EXE.html'
+        } else {
+            Write-Host ''
+            Write-Info "共 $pkgCount 个 CH34x 驱动包。多个版本并存时系统按匹配度选择，可能出现「装了新版仍走旧版」"
+        }
+    } catch {
+        Write-Warn "pnputil 枚举失败：$($_.Exception.Message)"
+        Write-Info '可改用：设备管理器 → 端口属性 → 驱动程序 → 驱动程序详细信息'
+    }
+
+    # ========================================================
+    # 6. 驱动安装历史（setupapi.dev.log）
+    # ========================================================
+    Write-Section 6 $SectionTotal '驱动安装历史（setupapi.dev.log）'
+    $sysRoot  = $(if ($env:SystemRoot) { $env:SystemRoot } else { 'C:\Windows' })
+    $setupLog = Join-Path $sysRoot 'INF\setupapi.dev.log'
+
+    if (-not (Test-Path -LiteralPath $setupLog)) {
+        Write-Info '未找到 setupapi.dev.log，跳过本节'
+    } else {
+        $fi = Get-Item -LiteralPath $setupLog -ErrorAction SilentlyContinue
+        if ($fi) {
+            $kb = [math]::Round($fi.Length / 1KB, 0)
+            Write-Host "  日志: $setupLog  ($kb KB, 最后写入 $($fi.LastWriteTime))" -ForegroundColor DarkGray
+        }
+
+        # ① 最近安装事务：以「>>>  [」为块首切分。
+        #    必须排除「>>>  Section start」，否则每条事务会被拆成两段、列表里一半是噪音。
+        $tail = @(Get-Content -LiteralPath $setupLog -Tail 2000 -ErrorAction SilentlyContinue)
+
+        $gblocks = @(); $gcur = $null
+        foreach ($line in $tail) {
+            if ($line -match '^>>>\s*\[') {
+                if ($gcur) { $gblocks += ,$gcur }
+                $gcur = New-Object System.Collections.ArrayList
+                [void]$gcur.Add($line)
+            } elseif ($gcur) { [void]$gcur.Add($line) }
+        }
+        if ($gcur) { $gblocks += ,$gcur }
+
+        # 优先展示与 CH34x 相关的事务：真实日志里混有大量 FTDI / 蓝牙 / 存储设备噪音，
+        # 直接取「最近 8 个」会让报告一半以上与本工具无关。
+        $ch34Blocks = @($gblocks | Where-Object { (($_ -join "`n") -match 'VID_1A86|ch34|CH34') })
+        if ($ch34Blocks.Count -gt 0) {
+            $recent = @($ch34Blocks | Select-Object -Last 5)
+            Write-Host "  最近 $($recent.Count) 个与 CH34x 相关的安装事务：" -ForegroundColor DarkGray
+        } else {
+            $recent = @($gblocks | Select-Object -Last 5)
+            Write-Host "  未找到 CH34x 相关事务，改为显示最近 $($recent.Count) 个其它设备事务：" -ForegroundColor DarkGray
+        }
+        foreach ($blk in $recent) {
+            $head = (($blk | Select-Object -First 1) -replace '^>>>\s*', '')
+            Write-Host "    · $head"
+        }
+
+        # ② 失败标记：默认全文扫描。
+        #    只扫尾部会漏掉较早的 Needs Reinstall —— 实测该记录位于 491 KB 日志的靠前位置。
+        $bigFile = ($fi -and $fi.Length -gt 20MB)
+        $reinstallHits = @()
+        $errorHits     = @()
+
+        if ($bigFile) {
+            foreach ($line in $tail) {
+                if ($line -match 'Needs Reinstall:\s*(\S+)') { $reinstallHits += $Matches[1] }
+                if ($line -match '^\s*!!!\s*(.+)$')         { $errorHits     += $Matches[1].Trim() }
+            }
+            Write-Info '日志超过 20 MB，仅扫描尾部 2000 行（可能漏掉较早记录）'
+        } else {
+            $ProgressPreference = 'SilentlyContinue'
+            $hits = @(Select-String -LiteralPath $setupLog -ErrorAction SilentlyContinue `
+                        -Pattern 'Needs Reinstall:\s*(\S+)', '^\s*!!!\s*(.+)$')
+            foreach ($h in $hits) {
+                $ln = $h.Line
+                if ($ln -match 'Needs Reinstall:\s*(\S+)')  { $reinstallHits += $Matches[1] }
+                elseif ($ln -match '^\s*!!!\s*(.+)$')       { $errorHits     += $Matches[1].Trim() }
+            }
+        }
+
+        if ($reinstallHits.Count -gt 0) {
+            $uniq = @($reinstallHits | Sort-Object -Unique)
+            Add-Warn "安装日志（含历史）中有 $($uniq.Count) 个设备实例被标记 Needs Reinstall"
+            foreach ($u in $uniq) { Write-Host "      - $u" -ForegroundColor Yellow }
+            Write-Info '含义：该实例的驱动绑定处于半失败状态。处理方式：卸载该设备并勾选「删除驱动程序软件」，再重新插拔'
+            Write-Info '若这些实例与当前在用设备不重合、且在用设备状态正常，可视为历史遗留，不影响使用'
+        }
+        if ($errorHits.Count -gt 0) {
+            $uniqErr = @($errorHits | Sort-Object -Unique)
+            Add-Warn "安装日志（含历史）中检出 $($uniqErr.Count) 处 !!! 错误标记"
+            foreach ($e in @($uniqErr | Select-Object -Last 5)) {
+                Write-Host "      - $e" -ForegroundColor Yellow
+            }
+        }
+        if ($reinstallHits.Count -eq 0 -and $errorHits.Count -eq 0) {
+            Write-Ok '安装日志中未发现 Needs Reinstall 或 !!! 错误'
+        }
+    }
+
+    # ========================================================
+    # 7. 挂载拓扑
+    # ========================================================
+    Write-Section 7 $SectionTotal '挂载拓扑（主板直出 / 经 Hub 级联）'
+    Write-Info 'CH340 经外置 Hub 级联时供电与枚举稳定性都会下降，是「偶发掉线」的高发原因'
+
+    if ($snap.Present.Count -eq 0) {
+        Write-Info '无在用设备，跳过'
+    } else {
+        foreach ($dev in $snap.Present) {
+            $nm = $(if ($dev.FriendlyName) { $dev.FriendlyName } else { $dev.InstanceId })
+            Write-Host "  ── $nm" -ForegroundColor Cyan
+
+            $chain = @(Get-ParentChain -InstanceId $dev.InstanceId -MaxDepth 3)
+            if ($chain.Count -eq 0) {
+                Write-Info '无法读取父设备链（PnpDevice 模块不可用或权限不足）'
+                continue
+            }
+
+            $depth = 0
+            foreach ($p in $chain) {
+                $depth++
+                $indent = '    ' + ('  ' * ($depth - 1)) + '└ '
+                Write-Host "$indent$($p.Name)"
+            }
+
+            # 沿整条父链统计 Hub 层级。
+            # 不能只看 chain[0].Name：FriendlyName 对 Hub 往往为空，必须靠 Get-DeviceLabel
+            # 回退到 DeviceDesc 才拿得到「通用 USB 集线器」这样的名字。
+            $hubHops = @($chain | Where-Object {
+                $_.InstanceId -notmatch '^USB\\ROOT_HUB' -and
+                $_.InstanceId -match '^USB\\' -and
+                $_.Name -match '集线器|Hub|hub'
+            })
+            $hasSuperSpeed = @($hubHops | Where-Object { $_.Name -match 'SuperSpeed|USB 3' }).Count -gt 0
+
+            if ($hubHops.Count -eq 0) {
+                Write-Ok '直连根集线器 / 控制器，无外置 Hub 级联（拓扑最优）'
+            } else {
+                $hubType = $(if ($hasSuperSpeed) { 'USB 3.x Hub' } else { 'USB 2.0 Hub' })
+                Add-Info "经 $($hubHops.Count) 层 $hubType 级联（最近一层：$($hubHops[0].Name)）"
+                Write-Info '若出现掉线 / 枚举失败，优先改为直连主板后置 USB 口，排除 Hub 供电因素'
+            }
+        }
+    }
+
+    Write-Host ''
+    Write-Host '  USB 控制器（原始名称，仅作参考，不做 2.0/3.x 数量统计）:' -ForegroundColor DarkGray
+    $ctrls = @(Get-CimInstance Win32_USBController -ErrorAction SilentlyContinue)
+    if ($ctrls.Count -eq 0) {
+        Write-Host '    (读取失败)' -ForegroundColor DarkGray
+    } else {
+        foreach ($c in $ctrls) { Write-Host "    · $($c.Name)" -ForegroundColor DarkGray }
+    }
+
+    # ========================================================
+    # 8. 系统安全策略
+    # ========================================================
+    Write-Section 8 $SectionTotal '系统安全策略'
+
+    # --- 8.1 测试签名模式 ---
+    # 修复点：bcdedit 在 testsigning 关闭时根本不输出该字段。
+    # 原实现无条件调用 $tsLine.ToString()，$null 时抛异常并被误报成「需管理员权限」。
+    $tsState = 'unknown'
+    if (-not $script:IsAdmin) {
+        $tsState = 'needadmin'
+    } else {
+        try {
+            $bcd = & bcdedit /enum 2>&1
+            if ($LASTEXITCODE -eq 0 -and $bcd) {
+                $tsLine = @($bcd | Where-Object { $_ -match 'testsigning' }) | Select-Object -First 1
+                if (-not $tsLine) {
+                    $tsState = 'off'                       # 无该字段 = 未开启
+                } elseif ($tsLine -match 'Yes|On|是|开') {
+                    $tsState = 'on'
+                } else {
+                    $tsState = 'off'
                 }
             }
-            Write-Host ''
-        }
+        } catch { $tsState = 'unknown' }
     }
-} catch {
-    Write-Warn "pnputil 枚举失败: $($_.Exception.Message)"
-}
 
-if (-not $foundDriver -and $isAdmin) {
+    switch ($tsState) {
+        'on'        { Add-Warn '测试签名模式已开启（testsigning=Yes）：系统不校验驱动签名，存在安全风险' }
+        'off'       { Write-Ok '测试签名模式未开启（驱动需有效签名才能加载）' }
+        'needadmin' { Write-Info '测试签名模式：需要管理员权限，已跳过（跳过不等于异常）' }
+        default     { Write-Info '测试签名模式：读取失败，状态未知' }
+    }
+
+    # --- 8.2 Secure Boot ---
+    # 优先读注册表：非管理员可读，且不会像 Confirm-SecureBootUEFI 那样抛
+    # terminating error（后者会被 Start-Transcript 记成 "PS>TerminatingError" 污染日志）。
+    $sbState = 'unknown'
     try {
-        $drivers = Get-WindowsDriver -Online -ErrorAction Stop | Where-Object {
-            $_.OriginalFileName -match 'ch34|wch|usbser' -or $_.ProviderName -match 'QinHeng|WCH|沁恒'
+        $sbKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State'
+        $sbVal = (Get-ItemProperty -LiteralPath $sbKey -Name UEFISecureBootEnabled -ErrorAction Stop).UEFISecureBootEnabled
+        if ($null -ne $sbVal) { $sbState = $(if ([int]$sbVal -eq 1) { 'on' } else { 'off' }) }
+    } catch { }
+
+    if ($sbState -eq 'unknown') {
+        try {
+            $sb = Confirm-SecureBootUEFI -ErrorAction Stop
+            $sbState = $(if ($sb) { 'on' } else { 'off' })
+        } catch { }
+    }
+
+    switch ($sbState) {
+        'on'    { Write-Info 'Secure Boot 已启用：未签名驱动会被拦截，需使用带 EV 签名的驱动（WCH 3.9+）' }
+        'off'   { Write-Ok 'Secure Boot 已关闭' }
+        default { Write-Info 'Secure Boot 状态未知（非 UEFI 启动 / 精简系统 / 权限不足）' }
+    }
+
+    # --- 8.3 安全软件（不止 Defender，覆盖第三方） ---
+    $avFound = $false
+    try {
+        $avs = @(Get-CimInstance -Namespace 'root/SecurityCenter2' -ClassName AntiVirusProduct -ErrorAction Stop)
+        foreach ($av in $avs) {
+            $avFound = $true
+            $rtOn  = [bool]($av.productState -band 0x1000)
+            $state = $(if ($rtOn) { '实时保护 开' } else { '实时保护 关' })
+            if ($rtOn) {
+                Write-Info "$($av.displayName) — $state（安装 inf 时可能拦截，属正常现象）"
+            } else {
+                Write-Ok "$($av.displayName) — $state"
+            }
         }
-        foreach ($drv in @($drivers)) {
-            $foundDriver = $true
-            Write-Host "  驱动: $($drv.OriginalFileName) | $($drv.ProviderName) | $($drv.DriverVersion)"
-        }
-    } catch { Write-Warn "Get-WindowsDriver 不可用: $($_.Exception.Message)" }
-}
-
-if (-not $foundDriver) {
-    Write-Warn '未检测到 CH340/WCH 驱动包（未安装，或当前权限无法枚举）'
-    $issues += '未检测到 CH340 驱动包：下载沁恒官方 CH341SER 驱动，管理员身份安装'
-}
-
-# ============================================================
-# 4. 驱动签名策略（兼容中英文系统 Yes/是）
-# ============================================================
-Write-Section 4 $total '驱动签名策略检测'
-$testSigningOn = $false
-try {
-    $bcd = bcdedit /enum '{current}'
-    $tsLine = $bcd | Select-String -Pattern 'testsigning' | Select-Object -First 1
-    if ($tsLine -match 'Yes|是|On') { $testSigningOn = $true }
-    Write-Host "  testsigning 原始值: $($tsLine.ToString().Trim())"
-} catch { Write-Warn 'bcdedit 读取失败（需管理员权限）' }
-
-if ($testSigningOn) {
-    Write-Warn '测试签名模式已开启（驱动强制签名已禁用）'
-} else {
-    Write-Host '  驱动强制签名: 已启用'
-}
-if (-not $testSigningOn -and ($ch340Devices | Where-Object { [int]$_.ConfigManagerErrorCode -eq 52 })) {
-    Write-Bad '存在代码52且签名强制开启：需禁用驱动强制签名或换用最新签名版驱动'
-    $issues += '代码52签名失败：高级启动 F7 禁用驱动强制签名，或安装沁恒最新版驱动'
-}
-
-# ============================================================
-# 5. Secure Boot
-# ============================================================
-Write-Section 5 $total 'Secure Boot 状态检测'
-try {
-    $uefi = Confirm-SecureBootUEFI -ErrorAction Stop
-    if ($uefi) {
-        Write-Warn 'Secure Boot 已启用：未签名驱动会被拦截，F7 禁用签名选项可能不可用'
-    } else {
-        Write-Ok 'Secure Boot 已关闭'
+    } catch {
+        Write-Info '无法枚举安全软件（SecurityCenter2 不可用）'
     }
-} catch {
-    Write-Warn '无法读取 Secure Boot 状态（非 UEFI 启动、虚拟机或权限不足）'
-}
-
-# ============================================================
-# 6. Defender 实时保护
-# ============================================================
-Write-Section 6 $total '安全软件状态检测'
-try {
-    $mp = Get-MpComputerStatus -ErrorAction Stop
-    if ($mp.RealTimeProtectionEnabled) {
-        Write-Warn 'Defender 实时保护已开启：安装驱动时可能拦截 inf，可临时关闭'
-    } else {
-        Write-Ok 'Defender 实时保护已关闭'
+    if (-not $avFound) {
+        try {
+            $mp = Get-MpComputerStatus -ErrorAction Stop
+            $rt = $(if ($mp.RealTimeProtectionEnabled) { '开' } else { '关' })
+            Write-Info "Windows Defender — 实时保护 $rt"
+        } catch { }
     }
-} catch {
-    Write-Warn '无法读取 Defender 状态（系统精简或权限不足）'
-}
 
-# ============================================================
-# 7. USB 控制器
-# ============================================================
-Write-Section 7 $total 'USB 控制器检测'
-$usb = @(Get-CimInstance Win32_USBController)
-$usb3 = @($usb | Where-Object { $_.Name -match 'USB 3\.0|USB3|xHCI' }).Count
-Write-Host "  USB 控制器总数: $($usb.Count)  (USB3/xHCI: $usb3, 其余: $($usb.Count - $usb3))"
-Write-Host '  建议: CH340 优先插 USB2.0 口（黑色），避开 USB3.0 蓝色口'
+    # ========================================================
+    # 9. COM 端口清单
+    # ========================================================
+    Write-Section 9 $SectionTotal 'COM 端口清单'
+    $portNames = @()
+    try { $portNames = @([System.IO.Ports.SerialPort]::GetPortNames() | Sort-Object) } catch { }
 
-# ============================================================
-# 8. 当前 COM 端口清单
-# ============================================================
-Write-Section 8 $total 'COM 端口清单'
-try {
-    $ports = [System.IO.Ports.SerialPort]::GetPortNames()
-    if ($ports) {
-        foreach ($p in $ports) { Write-Host "  $p" }
-        Write-Ok 'COM 口已枚举；若设备正常但打不开，检查是否被其他软件占用'
+    Write-Host '  系统当前可用端口（SerialPort.GetPortNames）:' -ForegroundColor DarkGray
+    if ($portNames.Count -eq 0) {
+        Add-Warn '系统当前无任何 COM 端口'
     } else {
-        Write-Warn '系统当前无任何 COM 端口'
+        foreach ($p in $portNames) { Write-Host "    · $p" }
     }
-} catch {
-    Write-Warn "串口枚举失败: $($_.Exception.Message)"
-}
 
-# ============================================================
-# 总结
-# ============================================================
-Write-Host ""
-Write-Host "========================================" -ForegroundColor Cyan
-Write-Host "  诊断总结" -ForegroundColor Cyan
-Write-Host "========================================" -ForegroundColor Cyan
-if ($issues.Count -eq 0) {
-    Write-Ok '未检测到明显异常。若仍无法使用，检查：开发板硬件、串口波特率/端口号、端口占用'
-} else {
-    Write-Warn '检测到以下可能问题：'
-    $i = 1
-    foreach ($x in $issues) { Write-Host "  $i. $x"; $i++ }
-}
-Write-Host ""
-Write-Host '官方驱动: https://www.wch.cn/downloads/CH341SER_EXE.html'
-Write-Host "日志文件: $logFile"
+    Write-Host ''
+    Write-Host '  CH340 端口映射（注册表设备 → 端口名，权威映射）:' -ForegroundColor DarkGray
+    $mapped        = @()
+    $mappedPresent = @()
+    foreach ($dev in $snap.All) {
+        $com = Get-PortNameFromRegistry $dev.InstanceId
+        if (-not $com) { continue }
+        $mapped += $com
+        $flag = $(if ($dev.Present) { '在用' } else { '幽灵' })
+        $nm   = $(if ($dev.FriendlyName) { $dev.FriendlyName } else { $dev.InstanceId })
+        Write-Host ("    · {0,-8} {1}  {2}" -f $com, $flag, $nm)
+        # 只有「在用」设备才参与下面的交叉校验：
+        # 幽灵设备在注册表里留有 PortName 属于正常残留，不该报成「端口未枚举」。
+        if ($dev.Present) { $mappedPresent += $com }
+    }
+    if ($mapped.Count -eq 0) {
+        Write-Info '无 CH340 端口映射记录（设备未成功安装为串口时会出现此情况）'
+    }
+    if ($mapped.Count -gt 0 -and $mappedPresent.Count -eq 0) {
+        Write-Info "注册表中的 $($mapped.Count) 条端口记录全部来自幽灵设备（历史残留），当前无真实串口"
+    }
 
-Stop-Transcript | Out-Null
+    # 交叉校验：在用设备有端口映射但系统枚举不到 → 端口未就绪或被独占
+    $missing = @($mappedPresent | Where-Object { $portNames -notcontains $_ } | Sort-Object -Unique)
+    if ($missing.Count -gt 0) {
+        Add-Warn "在用设备的端口未被系统枚举：$($missing -join ', ')"
+        Write-Info '常见原因：设备被禁用 / 端口被其他程序独占 / 设备刚插上尚未完成枚举'
+    }
+
+    # ========================================================
+    # 总结
+    # ========================================================
+    Write-Host ''
+    Write-Host '========================================' -ForegroundColor Cyan
+    Write-Host '  诊断总结' -ForegroundColor Cyan
+    Write-Host '========================================' -ForegroundColor Cyan
+
+    if ($script:Errors.Count -gt 0)      { $exitCode = 2 }
+    elseif ($script:Warns.Count -gt 0)   { $exitCode = 1 }
+    else                                 { $exitCode = 0 }
+
+    Write-Host "  阻断性问题: $($script:Errors.Count)    风险提示: $($script:Warns.Count)    环境信息: $($script:Infos.Count)"
+
+    if ($script:Errors.Count -gt 0) {
+        Write-Host ''
+        Write-Host '  ▼ 阻断性问题（会导致设备不可用）' -ForegroundColor Red
+        $i = 1
+        foreach ($x in $script:Errors) { Write-Host "   $i. $x"; $i++ }
+    }
+    if ($script:Warns.Count -gt 0) {
+        Write-Host ''
+        Write-Host '  ▼ 风险提示（可能影响稳定性）' -ForegroundColor Yellow
+        $i = 1
+        foreach ($x in $script:Warns) { Write-Host "   $i. $x"; $i++ }
+    }
+    if ($script:Errors.Count -eq 0 -and $script:Warns.Count -eq 0) {
+        Write-Host ''
+        Write-Ok '未发现异常。设备、驱动、端口映射均正常。'
+    }
+
+    # 全绿但实际仍不可用时给出出口，避免「查不出问题就没下文」
+    if ($script:Errors.Count -eq 0) {
+        Write-Host ''
+        Write-Host '  ▼ 若报告全绿但实际仍不可用，按症状对照' -ForegroundColor DarkGray
+        Write-Host '    · 打不开端口       → 端口被其他软件（串口助手 / IDE / 另一个烧录窗口）独占' -ForegroundColor DarkGray
+        Write-Host '    · 能打开但无数据   → 波特率不匹配 / TX-RX 接反 / 板子未上电 / 固件未运行' -ForegroundColor DarkGray
+        Write-Host '    · 烧录中途断开     → 优先怀疑 USB 线材、Hub 供电、驱动版本过旧' -ForegroundColor DarkGray
+        Write-Host '    · 时好时坏         → 换主板后置 USB 口，避开前置面板与 Hub' -ForegroundColor DarkGray
+    }
+
+    Write-Host ''
+    Write-Host '  官方驱动: https://www.wch.cn/downloads/CH341SER_EXE.html'
+    if ($logFile) { Write-Host "  日志文件: $logFile" }
+    Write-Host ''
+    Write-Info '日志内含机器名与用户名，对外分享前请自行脱敏'
+}
+finally {
+    if ($TranscriptionOn) {
+        try { Stop-Transcript | Out-Null } catch { }
+    }
+}
 
 if (-not $NoPause) {
-    Write-Host ""
+    Write-Host ''
     Read-Host '按回车键退出' | Out-Null
 }
+
+exit $exitCode
