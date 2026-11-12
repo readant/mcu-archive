@@ -46,11 +46,9 @@ if "%ISADMIN%"=="0" (
     exit /b
 )
 
-echo ============================================================
-echo   CH340 Driver Diagnostic ^(read-only, no system changes^)
-echo   Directory: %~dp0
-echo ============================================================
-echo.
+rem No banner here on purpose: Show-Logo inside the PS1 draws the startup
+rem screen. Keeping it in one place avoids two stacked headers, and avoids
+rem printing it twice when this BAT re-runs itself elevated.
 
 rem ---------- Run the PS1 ----------
 rem -NoPause is REQUIRED here: without it the user has to press Enter twice

@@ -37,11 +37,49 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\CH340_Diagnostic.ps1 -NoPa
 # 自定义日志目录
 powershell -NoProfile -ExecutionPolicy Bypass -File .\CH340_Diagnostic.ps1 -LogDir D:\diag
 
-# 只要结论、不输出原始数据附录
+# 不把原始数据附录写入日志（终端本来就不显示附录）
 powershell -NoProfile -ExecutionPolicy Bypass -File .\CH340_Diagnostic.ps1 -NoAppendix
+
+# 跳过启动画面（自动化 / CI 调用）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\CH340_Diagnostic.ps1 -NoLogo
+
+# 一次调用多个开关
+powershell -NoProfile -ExecutionPolicy Bypass -File .\CH340_Diagnostic.ps1 -NoPause -NoLogo
 ```
 
 **退出码**：`0` 无问题 · `1` 有风险提示 · `2` 有阻断性问题 · `3` 脚本自身异常中断
+
+---
+
+## 输出分层：终端看结论，日志看证据
+
+终端和日志是**同一份报告的两个层次**，不是两份不同的报告：
+
+| 内容 | 终端 | `logs\*.txt` |
+|---|---|---|
+| 启动画面 | 显示 | 不写入（装饰字符不进数据文件） |
+| 9 节摘要 + 结论段 | 显示，约 80 行 | 完整转录 |
+| DEVPKEY / 注册表 / 服务 / 驱动包原文 | **不显示** | 写入「详细数据」段 |
+| 附录 `[A]~[G]` | **不显示** | 写入，默认开启 |
+
+日志文件是**两段式**：上半部分是终端输出的完整转录，下半部分以
+`详细数据 / 原始证据` 分隔头开始，按章节顺序排列所有未打印的原始数据。
+
+因此**让 AI 分析时不需要人工挑段**：把 `logs\` 里最新那份 `.txt` 整份交给它即可。
+
+实现上用 `Add-Detail` / `Write-Field` 收集详情，脚本结束、`Stop-Transcript` 之后
+再追加写入（转录期间文件被句柄占用，必须先停）。追加时会先探测转录文件的实际编码：
+Windows PowerShell 5.1 与 7.x 的 `Start-Transcript` 编码不同（本机实测 5.1 写 UTF-8 BOM、
+7.6 写 UTF-8 无 BOM，部分系统写 UTF-16 LE），写错编码会让整段变成乱码。
+
+## 启动画面
+
+`Show-Logo` 绘制「L 君 · 雄心工作室 / AMBITION STUDIO」的 ASCII 标识，逐行淡入（合计约 0.4 秒）。
+它只打终端、不写日志；`-NoLogo` 可跳过，供自动化调用。
+
+`░` / `█` 在 GBK(936) 控制台下没有字形，会显示成方块，所以函数会临时切到 UTF-8 代码页打印，
+**结束后立刻恢复原代码页**。这一步是必要的：BAT 刻意不调用 `chcp 65001`，否则 Windows 会返回
+英文设备名（`Generic USB Hub`），中文报告反而更难读。
 
 ---
 
@@ -78,7 +116,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\CH340_Diagnostic.ps1 -NoAp
 
 ### 原始数据附录（供 AI 分析）
 
-正文各节是**给人看的摘要**，末尾附录是**给机器看的原始证据**。默认输出，加 `-NoAppendix` 可关闭。
+正文各节是**给人看的摘要**，末尾附录是**给机器看的原始证据**。
+附录**只写日志、终端不显示**，默认开启，加 `-NoAppendix` 可关闭。
 
 | 段 | 内容 |
 |---|---|
@@ -93,7 +132,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\CH340_Diagnostic.ps1 -NoAp
 
 设计意图：**AI 判断问题需要原始值，不需要我的判断**。所以附录不做筛选、不做缩写、不做总结。
 
-把结论段和附录一起贴给 AI，它拿到的证据与人完全相同。
+把 `logs\` 里整份日志贴给 AI，它拿到的证据与人完全相同，无需人工挑段。
 
 ### 附录里刻意做了两处「翻译」
 
@@ -125,7 +164,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\CH340_Diagnostic.ps1 -NoAp
 
 ---
 
-## 实测记录（2026-11-12，Windows 11 26100 / PowerShell 7.6）
+## 实测记录（2026-11-12，Windows 11 26100 / PowerShell 7.6 与 5.1）
 
 在本机验证通过的判据：
 
@@ -135,7 +174,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\CH340_Diagnostic.ps1 -NoAp
 - 父链正确解析为 `CH340 → 通用 USB 集线器 → 根集线器(USB 3.0) → AMD 控制器`，判定「经 1 层 USB 2.0 Hub 级联」
 - 幽灵设备的残留 `PortName` 不再被误报为「端口未枚举」
 
-**PowerShell 5.1 已验证**：2026-11-12 双击 `CH340诊断.bat` 实跑通过，日志内 `PowerShell：5.1.26100.1`、管理员权限、9 节全部正常输出、退出码 1（3 条风险提示）。
+**PowerShell 5.1 已验证**：2026-11-12 双击 `CH340诊断.bat` 实跑通过，日志内 `PowerShell：5.1.26100.1`、管理员权限、9 节全部正常输出、退出码 1（3 条风险提示）。输出分层改造后又用 5.1 子进程把 stdout 重定向到文件复核：Logo 的 12 行 art 连续、中文正常、stderr 为空。
+
+输出分层专项验证：
+
+- 终端约 80 行纯结论；日志 1203 行（转录 + 详情区 + 附录 `[A]~[G]`），`U+FFFD` 乱码 0 处
+- 编码探测：5.1 日志为 UTF-8 BOM、7.6 为 UTF-8 无 BOM，两种都正确追加详情，无 NUL 字节
+- `-NoAppendix`：详情区仍保留，附录 `[A]~[G]` 不写入
+- 代码页恢复后中文设备名保持本地化（`通用 USB 集线器` / `USB 根集线器(USB 3.0)`），未被切成英文
 
 已知无害现象：在部分终端（如 IDE 内置终端）运行时，`Get-PnpDeviceProperty` 可能短暂刷出进度条残影。日志文件不受影响。
 
@@ -165,3 +211,5 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\CH340_Diagnostic.ps1 -NoAp
 | setupapi 的 `exit(0xe000020e)` 被当失败 | `0xE000020E` 是 `ERROR_DI_DO_DEFAULT`（交给默认安装器），属正常返回 | 显式排除该值，并补充事务级 `[Exit status: SUCCESS]` |
 | `Device Status: 0x01806400` 被当成错误码 | 它其实是「已启动 + 驱动已加载」的正常位组合 | 解析位标志并标注 `→ 正常：已启动、驱动已加载` |
 | 只看 `pnputil` 版本号判断驱动旧 | 设备实际加载的可能是另一份文件 | 第 2 节取 `DEVPKEY_Device_DriverDate`，第 4 节清点 `drivers` 下全部 `CH34*` 文件 |
+| 终端刷 700+ 行 DEVPKEY / 注册表 / 日志原文 | 新手看不懂；给 AI 的证据又混在装饰里 | 输出分层：终端约 80 行结论，原始数据与附录 `[A]~[G]` 全部写进日志；追加时按转录文件实际编码写入 |
+| 无启动画面 | 双击时与其它工具没有辨识度 | `Show-Logo` 专属 ASCII 标识，临时切 UTF-8 代码页打印后立刻恢复 |
