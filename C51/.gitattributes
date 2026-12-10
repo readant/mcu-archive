@@ -1,0 +1,6 @@
+# Keil C51（uVision 在 Windows 下对 CRLF 最稳）
+*.c     text eol=crlf
+*.h     text eol=crlf
+*.asm   text eol=crlf
+*.s     text eol=crlf
+*.A51   text eol=crlf

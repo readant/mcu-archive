@@ -1,0 +1,6 @@
+# Keil C51（C52 与 C51 共用工具链，换行策略一致）
+*.c     text eol=crlf
+*.h     text eol=crlf
+*.asm   text eol=crlf
+*.s     text eol=crlf
+*.A51   text eol=crlf

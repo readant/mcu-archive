@@ -1,0 +1,4 @@
+# Keil MDK（ARM）源码检出为 CRLF
+*.c     text eol=crlf
+*.h     text eol=crlf
+*.s     text eol=crlf

@@ -1,0 +1,7 @@
+# ESP-IDF / Arduino 源码检出为 LF（与官方仓库一致）
+*.c     text eol=lf
+*.h     text eol=lf
+*.cpp   text eol=lf
+*.ino   text eol=lf
+*.py    text eol=lf
+*.toml  text eol=lf
