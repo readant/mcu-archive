@@ -1,20 +1,34 @@
 # STM32
 
-工具链路线：**STM32CubeCLT + CubeMX（CMake 工程）**，不再使用 Keil MDK。
+工具链路线：**STM32CubeCLI（bundle）+ CMake 工程**，不再使用 Keil MDK。
 
-## 目录约定
+## 工具链在哪
 
-- 本目录只放**自己写的 STM32 工程**（每个工程一个子目录，内含 `CMakeLists.txt`、`*.ioc`、`Core/`、`Drivers/`）。
-- 工具链、器件包、安装包全部放在 `D:\APP\STM32`，不占 C 盘：
+不在 C 盘，也不在 VSCode 扩展目录里，全部落在 `D:\APP\STM32`：
 
 ```
 D:\APP\STM32\
-├── CubeCLT-1.22.0\   # arm-none-eabi-gcc / GDB / CubeProgrammer / SVD
-├── CubeMX\           # 图形化配置，生成 .ioc 与初始化代码
-├── Packs\            # STM32Cube 固件包（HAL/LL）
-├── _installers\      # 安装包留底，便于重装
-└── Programmer-Logs\  # 下载器日志
+├── bundles\          # GCC 15.3.1 / CMake 4.4.3 / Ninja 1.13.2 / CubeProgrammer 2.24.0 / ST-LINK GDB 7.14.0
+├── Packs\            # CMSIS / STM32Cube 器件包
+├── cache\            # cube 下载缓存
+├── CubeMX\           # 图形化配置（需要时装这里）
+├── _installers\      # 安装包留底
+├── Programmer-Logs\  # 下载器日志
+└── setup-env.ps1     # 把上面这些 bin 接进用户 PATH
 ```
+
+这些 bundle 由 STM32CubeIDE for VS Code 自带的 `cube.exe` 从 `developer.st.com/bundles` 拉取，
+通过三个环境变量固定在 D 盘：`CUBE_BUNDLE_PATH`、`CMSIS_PACK_ROOT`、`CUBE_CACHE_PATH`。
+
+已安装的关键组件：
+
+| 组件 | 版本 |
+|---|---|
+| GNU Tools for STM32（arm-none-eabi-gcc） | 15.3.1 |
+| CMake | 4.4.3 |
+| Ninja | 1.13.2 |
+| STM32CubeProgrammer | 2.24.0 |
+| ST-LINK GDB Server | 7.14.0 |
 
 ## 本目录的编辑器配置
 
@@ -25,11 +39,11 @@ D:\APP\STM32\
 
 ## 新增工程的流程
 
-1. CubeMX 里选芯片 → 生成 **CMake** 工程到 `STM32/<工程名>/`。
-2. VSCode 打开该工程目录（配置文件选 `STM32`），首选一次「STM32Cube: Build」。
-3. 首次构建会生成 `build/compile_commands.json`，clangd 从此按真实编译参数解析。
+1. 用 CubeMX 或 ST 扩展的项目向导生成 **CMake** 工程到 `STM32/<工程名>/`。
+2. VSCode 打开该工程目录（配置文件选 `STM32`），执行一次「STM32Cube: Build」。
+3. 首次构建生成 `build/compile_commands.json`，clangd 从此按真实编译参数解析。
 
 ## 注意
 
-- 构建产物 `build/`、`sdkconfig` 之类的中间文件不入库（见仓库根 `.gitignore`）。
-- `.vscode` 下的配置只在本机生效，不入库。
+- `build/`、`.vscode/` 都不入库（见仓库根 `.gitignore`）。
+- 换机器时先跑一遍 `D:\APP\STM32\setup-env.ps1`，PATH 才有 arm-none-eabi-gcc。
