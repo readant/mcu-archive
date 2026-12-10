@@ -1,0 +1,6 @@
+# 编译产物与本地配置
+build/
+sdkconfig
+sdkconfig.old
+.vscode/ipch/
+*.map

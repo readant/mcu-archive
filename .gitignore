@@ -1,74 +1,82 @@
-# ===== 隐私保护 =====
-# 期末考试（含个人信息）
-C51/期末考试/
+# ==========================================================================
+# 作品站仓库：只提交自己跑通的项目（源码 + 工程文件 + README + 效果图）
+# 构建产物、IDE 状态、第三方代码、厂商资料、笔记一律本地保留，不入库。
+# 各工具链的目录级规则写在该工具链自己的 .gitignore 里，本文件只放跨板子的通用规则。
+# ==========================================================================
 
-# WiFi 凭据：真实 SSID / 密码写在 wifi_config.h，永不提交
-# 只提交占位符版本 wifi_config.example.h
-wifi_config.h
+# ---------- 编辑器 / 工具状态（工具链配置只留本地） ----------
+**/.vscode/*
+# 例外：归档根自己的浏览配置（搜索排除、编码、推荐扩展），不属于任何工具链
+!/.vscode/settings.json
+!/.vscode/tasks.json
+!/.vscode/extensions.json
+.idea/
+*.swp
+*.swo
+*~
+.workbuddy/
 
-# ===== 版权保护 =====
-# C51学习资料（需二创后才能提交）
-C51/学习/
-C51/学习_备份/
-# ESP32 第三方开发板资料（原理图/硬件手册/出厂资料，版权归原厂商）
-ESP32-S3/资料/
+# ---------- 系统 ----------
+Thumbs.db
+.DS_Store
+Desktop.ini
+~$*
 
-# ===== 文档类型 =====
+# ---------- 安装包 / 压缩包 ----------
+*.exe
+*.msi
+*.iso
+*.zip
+*.rar
+*.7z
+
+# ---------- 文档 ----------
 *.docx
 *.doc
 *.pptx
 *.ppt
 *.pdf
 
-# ===== 压缩包 =====
-*.zip
-*.rar
-*.7z
+# ---------- 凭据：真实 WiFi SSID / 密码，永不提交（只提交 .example.h） ----------
+wifi_config.h
 
-# ===== 编译产物 =====
-*.obj
-*.o
-*.a
-*.elf
-*.hex
-*.bin
-*.map
-*.lst
-*.lnp
-*.M51
-*.OBJ
-*.LST
-*.SBR
-*.MAP
-Objects/
-Listings/
+# ---------- Python ----------
+__pycache__/
+*.pyc
+.mypy_cache/
 
-# ===== Keil C51 无扩展名输出二进制 =====
-# ⚠️ 不要用「裸文件名」做规则（例如 1、2、9、10、12、65、helloc51、project、liushuideng）。
-# 裸规则会匹配「任意层级」同名的目录，仓库里真实存在的 C51/todo51/音乐/1/ 和
-# C52/helloc51/ 就曾被误伤：目录下新增的源码会被静默忽略，而且极难排查。
-# 改为按目录约定收敛 —— c/ 与 c_*/ 是 Keil 工程目录，只保留 .c/.h 源码，其余一律忽略。
-**/c/*
-!**/c/*.c
-!**/c/*.h
-**/c_*/*
-!**/c_*/*.c
-!**/c_*/*.h
-ISIS.dmp
+# ---------- 资料站（教材 / 工具 / 安装包汇总） ----------
+/资料站/
 
-# ===== Keil工程文件（版本绑定，不提交） =====
-*.uvproj
+# ---------- 通用临时文件 --------------
+build/
+*.tmp
+*.bak
+*.old
+
+# ---------- Keil（8051 与 ARM 共用） ----------
+# 只忽略用户状态与产物；工程文件 .uvproj / .uvprojx 保留入库，否则项目无法打开
 *.uvopt
 *.uvopt.bak
 *.uvgui.*
 *.plg
 *.build_log.htm
 *.dep
-*.d
+*.map
+*.MAP
+*.lst
+*.LST
+*.lnp
+*.M51
+*.obj
+*.OBJ
+*.o
+*.a
+*.elf
+*.hex
 *.crf
 *.axf
 *.tra
-*.htm
 *.sct
 *.cof
 *.dbg
@@ -82,64 +90,37 @@ ISIS.dmp
 *.lis
 *.SRC
 *.A51
+Objects/
+Listings/
 
-# ===== Proteus =====
-# 自动生成的备份与界面状态文件（确定不提交）
+# Keil 工程目录：只保留 .c / .h 源码，其余（输出二进制、调试记录）忽略
+# 不要用裸文件名做规则，会误伤同名目录下的源码
+**/c/*
+!**/c/*.c
+!**/c/*.h
+**/c_*/*
+!**/c_*/*.c
+!**/c_*/*.h
+
+# ---------- Proteus ----------
 *.DBK
 *.PWI
 *.SDF
 *.workspace
+ISIS.dmp
 Project Backups/
-#
-# .SEC：Proteus 电路区块统一放在 C51/proteus_blocks/ 分类库中维护。
-# 其它目录的散落导出默认不跟踪。
 *.SEC
-!C51/proteus_blocks/**/*.SEC
 
-# ===== ESP-IDF构建 =====
-build/
+# ---------- ESP-IDF ----------
+# build/ 已在上文通用规则里覆盖
 sdkconfig
 sdkconfig.old
 managed_components/
 dependencies.lock
 
-# ===== Arduino =====
+# ---------- Arduino ----------
 .cache/
 *.list
 *.lss
 *.eep
 *.sym
-
-# Arduino 第三方库（不提交，README 里说明安装方法）
-**/libraries/
-
-# ===== IDE =====
-.vscode/*
-!.vscode/settings.json
-.idea/
-*.swp
-*.swo
-*~
-
-# ===== 系统文件 =====
-Thumbs.db
-.DS_Store
-Desktop.ini
-
-# ===== 临时文件 =====
-*.tmp
-*.bak
-*.old
-
-# ===== Python 缓存 =====
-.mypy_cache/
-__pycache__/
-*.pyc
-
-# ===== 临时文件（Office） =====
-~$*
-
-# ===== WorkBuddy 工作区数据 =====
-# 注意：.workbuddy/ 是项目相关数据（记忆/日志），不是临时缓存，不要删除。
-# 这里只是让它不进版本库。
-.workbuddy/

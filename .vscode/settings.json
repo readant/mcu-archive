@@ -1,19 +1,33 @@
 {
-    // ===== 仓库内 C 源码统一使用 GBK（中文 Windows 下等同 ANSI）=====
-    // 原因：仓库约定使用 Keil uVision4（Keil4）+ Proteus 7.8；老版本 Keil C51
-    // 在中文 Windows 下按 ANSI(GBK) 解析源文件，若存成 UTF-8，中文注释和
-    // 中文字符串字面量会显示为乱码（LCD 上也会花屏）。
-    // 因此 .c/.h 全部保存为 GBK，这里按语言单独声明，避免整体默认值影响其它文件。
-    "[c]": {
-        "files.encoding": "gbk"
-    },
-    "[cpp]": {
-        "files.encoding": "gbk"
-    },
-
-    // ===== 其它文件保持 UTF-8（README.md 等）=====
+    // ===== 编码：仓库默认 UTF-8 =====
+    // GBK 只属于 Keil C51/C52 两棵老工具链的树（老 Keil 按 ANSI 解析源码，
+    // 存成 UTF-8 会乱码）。那条规则已下放到 C51/.vscode 与 C52/.vscode，
+    // 不能放在仓库根——否则 ESP-IDF / Arduino 的 UTF-8 源码会被按 GBK 打开，
+    // 中文注释变成「鈥斺€?」这种乱码。
     "files.encoding": "utf8",
     "files.autoGuessEncoding": false,
     "python-envs.defaultEnvManager": "ms-python.python:conda",
-    "python-envs.defaultPackageManager": "ms-python.python:conda"
+    "python-envs.defaultPackageManager": "ms-python.python:conda",
+    // 不让 CMake Tools 在打开工作区时自动 configure。仓库里有 183 份 CMakeLists，
+    // 构建统一交给 ESP-IDF 扩展（idf.py），否则 CMake Tools 会去 configure 某个例程、
+    // 额外生成一份 build/，并在状态栏多出一个容易点错的「CMake 构建」入口。
+    "cmake.configureOnOpen": false,
+
+    // ===== MCU 专用：压掉用户级 C/C++ 默认值 =====
+    // 用户设置里 C_Cpp.default.compilerPath 指向 MinGW g++、intelliSenseMode 为
+    // windows-gcc-x64、includePath 是 mingw 的 C++ 头文件，这些在单片机仓库里纯属干扰：
+    // 打开 ESP32 工程时 C/C++ 插件会按 x64 桌面程序解析 xtensa 代码，esp_*.h 全部标红。
+    // 这里显式置空，让 IntelliSense 改用各工程 build/compile_commands.json
+    //（由 ESP-IDF 扩展 / CMake Tools 生成），ESP32 与 ESP32-S3 各自的编译器才不会互相打架。
+    "C_Cpp.default.compilerPath": "",
+    "C_Cpp.default.intelliSenseMode": "",
+    "C_Cpp.default.includePath": [],
+
+    // ===== 搜索跳过构建产物，避免 build/ 里几千个中间文件淹没结果 =====
+    "search.exclude": {
+        "**/build/**": true,
+        "**/.workbuddy/**": true,
+        "**/__pycache__/**": true
+    },
+    "idf.currentSetup": "D:\\APP\\Espressif\\frameworks\\esp-idf-v5.4.4"
 }

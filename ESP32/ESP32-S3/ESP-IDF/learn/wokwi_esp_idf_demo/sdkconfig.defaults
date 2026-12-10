@@ -1,0 +1,4 @@
+# 目标芯片：必须和 diagram.json 里的板子一致，否则固件无法启动
+CONFIG_IDF_TARGET="esp32s3"
+# Wokwi 按 flasher_args.json 里的 flash_size 模拟 Flash 容量
+CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y

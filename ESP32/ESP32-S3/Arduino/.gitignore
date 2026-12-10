@@ -1,0 +1,5 @@
+# Arduino 工具链：第三方库体积 112 MB / 2739 文件，按 README 说明本地安装
+libraries/
+
+# 正点原子入门三例（厂商例程）；02-oled / 03-tft 是自写工程，保留入库
+alientek-dnesp32s3/01-basic/

@@ -1,0 +1,10 @@
+﻿# ESP-IDF Partition Table
+# Name,   Type, SubType, Offset,   Size,     Flags
+nvs,      data, nvs,     0x9000,   0x6000,,
+phy_init, data, phy,     0xf000,   0x1000,,
+factory,  app,  factory, 0x10000,  0x1F0000,,
+# 音频资源分区（M3）：存放预生成的全词表音频包。
+# subtype 用 0x40（自定义 data 子类型）——这里**不使用文件系统**，
+# 而是一个由 audio 组件直接管理的裸分区（见 components/audio/lx_audio_out.c）。
+# 4 MB 远超需要：16 词约 100 KB，50 词约 330 KB；留足余量以容纳更长词表。
+audio,    data, 0x40,    0x200000, 0x400000,,

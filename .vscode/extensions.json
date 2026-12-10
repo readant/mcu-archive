@@ -1,0 +1,44 @@
+{
+  // =====================================================================
+  // 本仓库（mcu-archive）的编辑器能力清单
+  //
+  // 只列嵌入式相关的扩展。首次打开时 VSCode 会给出「安装」提示，
+  // 已经装过的只做登记，不重复下载。
+  // =====================================================================
+
+  "recommendations": [
+    // ESP-IDF 主线
+    "espressif.esp-idf-extension",
+    "ms-vscode.cpptools",
+    "ms-vscode.cpp-devtools",
+    "ms-vscode.cmake-tools",
+
+    // Arduino 草图（296 个）
+    "platformio.platformio-ide",
+
+    // 无硬件时仿真
+    "wokwi.wokwi-vscode",
+
+    // STM32 断点调试（配 OpenOCD / J-Link）
+    "marus25.cortex-debug",
+
+    // 串口收发、bin/elf 查看
+    "ms-vscode.vscode-serial-monitor",
+    "ms-vscode.hexeditor",
+
+    // 仓库维护
+    "mhutchie.git-graph",
+    "ms-vscode.powershell",
+    "ms-ceintl.vscode-language-pack-zh-hans"
+  ],
+
+  // 这些跟嵌入式的符号解析、启动速度都是负收益
+  "unwantedRecommendations": [
+    "ms-python.python",
+    "ms-toolsai.jupyter",
+    "charliermarsh.ruff",
+    "redhat.java",
+    "vue.volar",
+    "renpy.language-renpy"
+  ]
+}

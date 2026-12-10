@@ -1,0 +1,16 @@
+# Wokwi for VS Code 的工程配置，必须和 CMakeLists.txt 放在同一层
+#
+# firmware 指向 idf.py build 生成的 flasher_args.json：
+#   它列出了 bootloader / 分区表 / 应用镜像的偏移，Wokwi 按同样的偏移加载，
+#   所以仿真出来的 Flash 内容与真实烧写一致（自定义分区表、文件系统也能用）。
+# elf 指向应用 ELF，调试和符号都用它，文件名来自 CMakeLists.txt 里的 project(...)
+#
+# 注意：如果你用 idf.py -B out build 改过构建目录，这里要同步改成 out/…
+
+[wokwi]
+version = 1
+firmware = 'build/flasher_args.json'
+elf = 'build/wokwi_esp_idf_demo.elf'
+
+# 想用 VS Code 调试器断点，就打开下面这行（端口要和 .vscode/launch.json 一致）
+gdbServerPort = 3333
