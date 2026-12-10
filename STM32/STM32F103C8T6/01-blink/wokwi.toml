@@ -1,0 +1,8 @@
+# Wokwi 仿真配置
+# 板卡：STM32 Blue Pill（STM32F103C8T6），板载 LED 在 PC13
+# 固件来自 CMake Debug 构建产物，build/Debug 由 cmake --preset Debug 生成
+
+[wokwi]
+version = 1
+firmware = "build/Debug/01-blink.elf"
+elf = "build/Debug/01-blink.elf"
